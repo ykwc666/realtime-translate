@@ -51,6 +51,13 @@ class PipelineConfig:
     MT_BEAM_MIN_SRC_CHARS: int = 20
     MT_DECODE_BEAM_LONG: int = 3
     MT_CONTEXT_TURNS: int = 5
+    MT_LLM_BACKEND: str = "auto"
+    MT_LOCAL_GGUF_PATH: str = str(config.MT_LOCAL_GGUF_PATH)
+    COPILOT_LOCAL_GGUF_PATH: str = str(getattr(config, "COPILOT_LOCAL_GGUF_PATH", config.MT_LOCAL_GGUF_PATH))
+    MT_LLM_MODEL: str = "qwen2.5:1.5b"
+    MT_LLM_THREADS: int = 6
+    MT_SMART_ROUTE_SIMPLE: bool = False
+    MT_HYBRID_ASYNC_REFINE: bool = True
 
     ENDPOINT_SEMANTIC_ENABLED: bool = False
     ENDPOINT_FAST_SILENCE_SEC: float = 0.25
@@ -79,13 +86,26 @@ class PipelineConfig:
         if not isinstance(raw, dict):
             raise ValueError(f"预设文件格式错误（需为映射）: {path}")
         valid_names = {f.name for f in fields(cls)}
-        updates = {k: v for k, v in raw.items() if k in valid_names}
+        unknown = sorted(k for k in raw.keys() if k not in valid_names)
+        if unknown:
+            raise ValueError(f"未知的预设配置项: {unknown} ({path})")
+        updates: dict[str, Any] = {}
+        for k, v in raw.items():
+            if k in ("MT_LOCAL_GGUF_PATH", "COPILOT_LOCAL_GGUF_PATH") and isinstance(v, str):
+                p = Path(v)
+                updates[k] = str(p if p.is_absolute() else (Path(config.ROOT) / p))
+            else:
+                updates[k] = v
         base_cfg = base if base is not None else cls.from_config_module()
         return replace(base_cfg, **updates)
 
     def apply_to_config(self, cfg: Any = config) -> None:
         for f in fields(self):
-            setattr(cfg, f.name, getattr(self, f.name))
+            val = getattr(self, f.name)
+            if f.name in ("MT_LOCAL_GGUF_PATH", "COPILOT_LOCAL_GGUF_PATH") and isinstance(val, str):
+                p = Path(val)
+                val = p if p.is_absolute() else (Path(config.ROOT) / p)
+            setattr(cfg, f.name, val)
 
 
 def resolve_preset_path(preset: str | Path) -> Path:

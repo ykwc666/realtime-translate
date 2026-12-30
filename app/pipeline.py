@@ -322,6 +322,12 @@ class TranslatePipeline:
                 pool.shutdown(wait=False)
             except Exception:  # noqa: BLE001
                 pass
+        asr_closer = getattr(getattr(self, "asr", None), "close", None)
+        if callable(asr_closer):
+            try:
+                asr_closer()
+            except Exception:  # noqa: BLE001
+                pass
         for llm in (
             getattr(self, "llm_client", None),
             getattr(getattr(self, "translator", None), "llm_client", None),
@@ -470,26 +476,27 @@ class TranslatePipeline:
         print(
             "环回对端→我：系统播放声 → ASR → en→zh → 中文播报；Ctrl+C 退出\n"
             f"  可选环回: {devices or ['(无)']}\n"
-            "  注意：TTS 若与环回同设备会自听；请用 VB-CABLE 等把对端/TTS 分到不同设备。"
+            "  注意：TTS 若与环回同设备会自听；已独立启用 LOOPBACK_MUTE_ON_TTS。"
         )
         lb = LoopbackStream()
-        # 独立 ASR 实例，便于麦路与环回并行且不抢同一 stream
-        asr_lb = StreamingAsr()
+        # 复用同一份只读 ASR 模型权重（解码状态按句隔离），省 ~500MB RAM 与二次冷启动
         engine = DualTrackEngine(
-            asr_lb,
+            self.asr,
             self.translator,
             self.tts,
             play=self.tts is not None,
             force_src_lang="en",
             label="loopback",
         )
+        if hasattr(engine.tts_q, "set_loopback_mute_cb"):
+            engine.tts_q.set_loopback_mute_cb(lb.mute)
         self._attach_engine(engine)
         lb.start()
         try:
             for chunk in lb.chunks():
                 finished = engine.feed_chunk(
                     chunk,
-                    mute_cb=lb.mute if config.LOOPBACK_MUTE_ON_TTS else None,
+                    mute_cb=None,
                     allow_async_partial=True,
                 )
                 if finished is not None and config.LOOPBACK_MUTE_ON_TTS:
@@ -499,19 +506,19 @@ class TranslatePipeline:
         finally:
             lb.stop()
 
-    def run_duplex(self) -> None:
-        """麦（zh→en）+ 环回（en→zh）并行线程。"""
+    def run_duplex(self, tts_route: str = "both") -> None:
+        """麦（zh→en）+ 环回（en→zh）并行线程。tts_route: both | peer_only | off。"""
         devices = list_loopback_devices()
+        route = (tts_route or "both").strip().lower()
         print(
-            "双通道：麦 zh→en + 环回 en→zh（各一路 final_only）；Ctrl+C 退出\n"
+            f"BabelLive 双通道（tts_route={route}）：麦 zh→en + 环回 en→zh；Ctrl+C 退出\n"
             f"  环回设备候选: {devices or ['(无)']}\n"
-            "  强烈建议：对端声音与本机 TTS 输出分设备，否则环回会吃到自己的翻译。"
+            "  提示：无虚拟声卡时建议 --tts-route peer_only，避免自身英文 TTS 回灌环回。"
         )
         from .denoise import MicDenoiser
 
         mic = MicStream()
         lb = LoopbackStream()
-        asr_lb = StreamingAsr()
         denoise = MicDenoiser()
         aec = None
         if bool(getattr(config, "MIC_AEC_ENABLED", False)):
@@ -522,25 +529,33 @@ class TranslatePipeline:
                 filter_len=int(getattr(config, "MIC_AEC_FILTER_LEN", 512)),
                 mu=float(getattr(config, "MIC_AEC_MU", 0.35)),
             )
-            if self.tts is not None:
+            # 仅在显式分离 TTS 输出设备时才额外挂载 TTS 参考，防止与 loopback 重复灌入造成漂移
+            if self.tts is not None and str(getattr(config, "TTS_OUTPUT_DEVICE_NAME", "") or "").strip():
                 self.tts.on_playback_pcm = aec.feed_reference
             self._emit_ready("aec", "ready")
+        play_mic = (self.tts is not None) and (route == "both")
+        play_lb = (self.tts is not None) and (route in ("both", "peer_only"))
+        # 复用 self.asr 权重，消除二次同步加载（节省 ~500MB RAM）
         eng_mic = DualTrackEngine(
             self.asr,
             self.translator,
             self.tts,
-            play=self.tts is not None,
+            play=play_mic,
             force_src_lang="zh",
             label="mic",
         )
         eng_lb = DualTrackEngine(
-            asr_lb,
+            self.asr,
             self.translator,
             self.tts,
-            play=self.tts is not None,
+            play=play_lb,
             force_src_lang="en",
             label="loopback",
         )
+        if hasattr(eng_mic.tts_q, "set_loopback_mute_cb"):
+            eng_mic.tts_q.set_loopback_mute_cb(lb.mute)
+        if hasattr(eng_lb.tts_q, "set_loopback_mute_cb"):
+            eng_lb.tts_q.set_loopback_mute_cb(lb.mute)
         self._attach_engine(eng_mic)
         self._attach_engine(eng_lb)
         stop = threading.Event()
@@ -563,7 +578,7 @@ class TranslatePipeline:
                     if chunk.size == 0:
                         continue
                     finished = eng_mic.feed_chunk(
-                        chunk, mute_cb=_mute_both, allow_async_partial=True
+                        chunk, mute_cb=mic.mute, allow_async_partial=True
                     )
                     if finished is not None:
                         _post_utt_echo_pad(
@@ -585,7 +600,7 @@ class TranslatePipeline:
                         aec.feed_reference(chunk, config.SAMPLE_RATE)
                     finished = eng_lb.feed_chunk(
                         chunk,
-                        mute_cb=_mute_both if config.LOOPBACK_MUTE_ON_TTS else None,
+                        mute_cb=mic.mute if play_lb else None,
                         allow_async_partial=True,
                     )
                     if finished is not None and config.LOOPBACK_MUTE_ON_TTS:

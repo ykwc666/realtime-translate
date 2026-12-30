@@ -837,7 +837,7 @@ class TtsPlayer:
                 cb_ref = self.on_playback_pcm
                 if callable(cb_ref):
                     try:
-                        cb_ref(chunk.copy(), sample_rate)
+                        cb_ref(chunk.copy(), sr)
                     except Exception:  # noqa: BLE001
                         pass
                 if not wrote_nonzero and np.any(chunk):

@@ -650,8 +650,9 @@ def retranscribe_stereo_audio(
     asr: StreamingAsr | None = None,
     translator: Translator | None = None,
     sr: int = config.SAMPLE_RATE,
+    peer_offset_sec: float = 0.0,
 ) -> tuple[list[Segment], dict[str, Any]]:
-    """零成本说话人分离：左声道=[我]（zh），右声道=[对方]（en），按时间合并。"""
+    """零成本说话人分离：左声道/mic_raw=[我]（zh），右声道/peer_raw=[对方]（en），按时间合并。"""
     if asr is None:
         asr = StreamingAsr()
     if translator is None:
@@ -666,6 +667,9 @@ def retranscribe_stereo_audio(
         s.speaker = "我"
     for s in segs_peer:
         s.speaker = "对方"
+        if peer_offset_sec:
+            s.t0 = max(0.0, s.t0 + float(peer_offset_sec))
+            s.t1 = max(s.t0, s.t1 + float(peer_offset_sec))
     merged = sorted([*segs_me, *segs_peer], key=lambda s: (s.t0, s.t1))
     for i, seg in enumerate(merged):
         seg.idx = i
@@ -697,10 +701,30 @@ def retranscribe_session(
     summarize: bool = False,
 ) -> RetranscribeResult:
     session = resolve_session_dir(session_dir)
+    peer_wav = session / "peer_raw.wav"
     stereo_wav = session / "duplex_raw.wav"
     wav = session / "mic_raw.wav"
+    meta_data: dict[str, Any] = {}
+    meta_file = session / "meta.json"
+    if meta_file.is_file():
+        try:
+            meta_data = json.loads(meta_file.read_text(encoding="utf-8"))
+        except Exception:  # noqa: BLE001
+            meta_data = {}
     print(f"[post] session={session}")
-    if stereo_wav.is_file():
+    if peer_wav.is_file() and wav.is_file():
+        ch0 = load_wav(str(wav), target_sr=config.SAMPLE_RATE)
+        ch1 = load_wav(str(peer_wav), target_sr=config.SAMPLE_RATE)
+        segments, report = retranscribe_stereo_audio(
+            ch0,
+            ch1,
+            asr=asr,
+            translator=translator,
+            sr=config.SAMPLE_RATE,
+            peer_offset_sec=float(meta_data.get("peer_offset_sec") or 0.0),
+        )
+        report["diarization"] = "dual_track_wav"
+    elif stereo_wav.is_file():
         ch0, ch1, sr = _load_stereo_wav(stereo_wav, target_sr=config.SAMPLE_RATE)
         segments, report = retranscribe_stereo_audio(
             ch0, ch1, asr=asr, translator=translator, sr=sr
@@ -716,13 +740,7 @@ def retranscribe_session(
     # live_compare：仅同一 session 的 live.jsonl；非 vad/duplex 或空文件 → null
     # 绝不回退去读 data/harvest/
     report["live_compare"] = None
-    meta_mode = ""
-    meta_file = session / "meta.json"
-    if meta_file.is_file():
-        try:
-            meta_mode = str(json.loads(meta_file.read_text(encoding="utf-8")).get("mode") or "")
-        except Exception:  # noqa: BLE001
-            meta_mode = ""
+    meta_mode = str(meta_data.get("mode") or "")
     live_file = Path(live_path) if live_path else (session / "live.jsonl")
     if meta_mode in ("vad", "duplex") and live_file.is_file():
         live_rows: list[dict] = []
@@ -735,9 +753,17 @@ def retranscribe_session(
         from .context_memory import DialogueMemory
         from .glossary import GlossaryStore
         from .meeting_copilot import MeetingCopilot
+        from .mt_llm import create_copilot_llm_translator
 
-        cp = MeetingCopilot(DialogueMemory(), GlossaryStore())
-        report["copilot_summary"] = cp.generate_post_meeting_summary(segments, session)
+        gs = GlossaryStore(getattr(config, "GLOSSARY_PATH", None))
+        copilot_llm = create_copilot_llm_translator()
+        try:
+            cp = MeetingCopilot(DialogueMemory(), gs, llm_client=copilot_llm)
+            report["copilot_summary"] = cp.generate_post_meeting_summary(segments, session)
+        finally:
+            closer = getattr(copilot_llm, "close", None)
+            if callable(closer):
+                closer()
     write_outputs(session, segments, report)
     print(
         f"[post] segments={len(segments)} chunks={report['chunks']} "

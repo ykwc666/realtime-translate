@@ -63,12 +63,16 @@ MT_LLM_TIMEOUT_SEC = 2.5
 MT_LLM_BACKEND = "auto"
 # 默认本地翻译精修模型：腾讯 HY-MT1.5-1.8B（5路实测 P50=965ms 且翻译最准；亦可通过 preset 切换 Qwen3.5-0.8B）
 MT_LOCAL_GGUF_PATH = MODELS_DIR / "llm" / "HY-MT1.5-1.8B-Q4_K_M.gguf"
+# 专职 Copilot/会后纪要的本地通用小模型（HY-MT 不做 JSON 摘要）
+COPILOT_LOCAL_GGUF_PATH = MODELS_DIR / "llm" / "Qwen3.5-0.8B-Q4_K_M.gguf"
 MT_LOCAL_LLAMA_SERVER = MODELS_DIR / "llm" / "bin" / "llama-server.exe"
 MT_LLM_THREADS = 6
 MT_LLM_N_CTX = 2048
 MT_LLM_LOCAL_TIMEOUT_SEC = 10.0
 # 智能短句路由：简单短句（无术语/无指代）直走 CT2/TM (~0-50ms)
 MT_SMART_ROUTE_SIMPLE = False
+# hybrid 模式下是否异步后台精修（不阻塞音频采集线程）
+MT_HYBRID_ASYNC_REFINE = True
 OPUS_ZH_EN = MODELS_DIR / "opus-mt-zh-en"
 OPUS_EN_ZH = MODELS_DIR / "opus-mt-en-zh"
 # zh→en：通话域 LoRA CT2（data/mt_call_seed）；回退可改回 opus-mt-zh-en-ct2

@@ -554,3 +554,31 @@ def create_llm_translator(
     if backend in ("auto", "local") and gguf.is_file() and server_exe.is_file():
         return LocalLlamaTranslator(gguf, server_exe=server_exe)
     return LlmTranslator(cfg)
+
+
+def create_copilot_llm_translator(
+    cfg: LlmMtConfig | None = None,
+) -> LlmTranslator | LocalLlamaTranslator | None:
+    """专职 Copilot / 会后纪要的 LLM 客户端（HY-MT 不做 JSON 摘要，优先选 Qwen3.5 通用小模型）。"""
+    env_url = (
+        os.environ.get("RT_LLM_BASE_URL") or os.environ.get("OPENAI_BASE_URL") or ""
+    ).strip()
+    if env_url:
+        return LlmTranslator(cfg)
+    copilot_gguf = Path(
+        getattr(
+            config,
+            "COPILOT_LOCAL_GGUF_PATH",
+            config.MODELS_DIR / "llm" / "Qwen3.5-0.8B-Q4_K_M.gguf",
+        )
+    )
+    server_exe = Path(
+        getattr(
+            config,
+            "MT_LOCAL_LLAMA_SERVER",
+            config.MODELS_DIR / "llm" / "bin" / "llama-server.exe",
+        )
+    )
+    if copilot_gguf.is_file() and server_exe.is_file():
+        return LocalLlamaTranslator(copilot_gguf, server_exe=server_exe)
+    return None

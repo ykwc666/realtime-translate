@@ -377,7 +377,8 @@ class DualTrackEngine:
         self._probe_reset()
         draft = getattr(self, "_draft_mt", None)
         if draft is not None:
-            draft.reset(self._utt_id)
+            # 传 -1 让任何在途旧草稿线程在校验 utt_id != self._utt_id 时立即作废
+            draft.reset(-1)
 
     def _capture_open_probe(self) -> None:
         """从 endpoint 抄开说窗指标（只读）。"""
@@ -761,23 +762,117 @@ class DualTrackEngine:
                 bus = getattr(self, "event_bus", None)
                 src_lang_f = src
                 tgt_lang_f = "en" if src == "zh" else "zh"
+                utt_id_snap = self._utt_id
+                active_eng = str(getattr(self.translator, "engine", "ct2") or "ct2").lower()
 
-                def _on_draft(draft_txt: str, _c=clause, _ch=ch, _sl=src_lang_f, _tl=tgt_lang_f) -> None:
-                    if bus is not None and draft_txt:
-                        from .event_bus import DraftMtEvent
+                if (
+                    active_eng == "hybrid"
+                    and bus is not None
+                    and bool(getattr(config, "MT_HYBRID_ASYNC_REFINE", True))
+                ):
+                    # 快层 CT2 立即返回（~100ms，不阻塞音频线程），慢层 LLM 后台流式原地精修
+                    t_d0 = time.perf_counter()
+                    draft_txt, draft_raw, draft_tm = self.translator._translate_ct2_or_tf(
+                        clause, src_lang_f, tgt_lang_f
+                    )
+                    from .translate import TranslateResult
 
-                        bus.publish(
-                            DraftMtEvent(
-                                channel=_ch,
-                                src=_c,
-                                draft_tgt=draft_txt,
-                                src_lang=_sl,
-                                tgt_lang=_tl,
-                                utt_id=self._utt_id,
-                            )
+                    mt = TranslateResult(
+                        src_lang=src_lang_f,
+                        tgt_lang=tgt_lang_f,
+                        text=draft_txt,
+                        ms=(time.perf_counter() - t_d0) * 1000.0,
+                        from_tm=draft_tm,
+                        mt_raw=draft_raw,
+                        engine="ct2",
+                        draft_text=draft_txt,
+                    )
+                    self._last_final_provisional = True
+                    _clause_snap = clause
+
+                    def _bg_refine() -> None:
+                        from .event_bus import FinalRefineEvent
+
+                        acc: list[str] = []
+
+                        def _on_tok(tok: str) -> None:
+                            acc.append(tok)
+                            partial = "".join(acc).strip()
+                            if partial:
+                                bus.publish(
+                                    FinalRefineEvent(
+                                        utt_id=utt_id_snap,
+                                        channel=ch,
+                                        src=_clause_snap,
+                                        tgt=partial,
+                                        src_lang=src_lang_f,
+                                        tgt_lang=tgt_lang_f,
+                                        done=False,
+                                    )
+                                )
+
+                        refined = self.translator.refine_with_llm(
+                            _clause_snap,
+                            src_lang_f,
+                            tgt_lang_f,
+                            channel=ch,
+                            on_token=_on_tok,
                         )
+                        if refined:
+                            bus.publish(
+                                FinalRefineEvent(
+                                    utt_id=utt_id_snap,
+                                    channel=ch,
+                                    src=_clause_snap,
+                                    tgt=refined,
+                                    src_lang=src_lang_f,
+                                    tgt_lang=tgt_lang_f,
+                                    done=True,
+                                )
+                            )
 
-                mt = self.translator.translate(clause, src_lang=src, channel=ch, on_draft=_on_draft)
+                    threading.Thread(target=_bg_refine, name="mt-refine", daemon=True).start()
+                else:
+                    acc_tok: list[str] = []
+
+                    def _on_draft(draft_txt: str, _c=clause, _ch=ch, _sl=src_lang_f, _tl=tgt_lang_f) -> None:
+                        if bus is not None and draft_txt:
+                            from .event_bus import DraftMtEvent
+
+                            bus.publish(
+                                DraftMtEvent(
+                                    channel=_ch,
+                                    src=_c,
+                                    draft_tgt=draft_txt,
+                                    src_lang=_sl,
+                                    tgt_lang=_tl,
+                                    utt_id=utt_id_snap,
+                                )
+                            )
+
+                    def _on_token_llm(tok: str, _c=clause, _ch=ch, _sl=src_lang_f, _tl=tgt_lang_f) -> None:
+                        if bus is not None:
+                            from .event_bus import DraftMtEvent
+
+                            acc_tok.append(tok)
+                            bus.publish(
+                                DraftMtEvent(
+                                    channel=_ch,
+                                    src=_c,
+                                    draft_tgt="".join(acc_tok).strip(),
+                                    src_lang=_sl,
+                                    tgt_lang=_tl,
+                                    utt_id=utt_id_snap,
+                                )
+                            )
+
+                    mt = self.translator.translate(
+                        clause,
+                        src_lang=src,
+                        channel=ch,
+                        on_draft=_on_draft,
+                        on_token=_on_token_llm if (bus is not None and active_eng == "llm") else None,
+                    )
             else:
                 mt = self.translator.translate(clause, src_lang=src)
             self.mt_ms_sum += mt.ms
@@ -989,6 +1084,10 @@ class DualTrackEngine:
         t_wait = time.perf_counter()
         while self._partial_busy and (time.perf_counter() - t_wait) < 2.0:
             time.sleep(0.02)
+        draft_cur = getattr(self, "_draft_mt", None)
+        if draft_cur is not None:
+            draft_cur.reset(-1)
+        self._last_final_provisional = False
 
         t_cut = time.perf_counter()
         sil = self._trailing_silence_sec()
@@ -1227,15 +1326,27 @@ class DualTrackEngine:
             else detect_lang(self.stats.source)
         )
         tgt_lang_f = "en" if src_lang_f == "zh" else "zh"
+        prov = bool(getattr(self, "_last_final_provisional", False))
         if sw is not None:
             if hasattr(sw, "final_channel"):
-                sw.final_channel(
-                    ch,
-                    self.stats.source,
-                    self.stats.translated,
-                    src_lang=src_lang_f,
-                    tgt_lang=tgt_lang_f,
-                )
+                try:
+                    sw.final_channel(
+                        ch,
+                        self.stats.source,
+                        self.stats.translated,
+                        src_lang=src_lang_f,
+                        tgt_lang=tgt_lang_f,
+                        utt_id=self._utt_id,
+                        provisional=prov,
+                    )
+                except TypeError:
+                    sw.final_channel(
+                        ch,
+                        self.stats.source,
+                        self.stats.translated,
+                        src_lang=src_lang_f,
+                        tgt_lang=tgt_lang_f,
+                    )
             else:
                 sw.final(self.stats.source, self.stats.translated)
         bus = getattr(self, "event_bus", None)
@@ -1250,6 +1361,7 @@ class DualTrackEngine:
                     src_lang=src_lang_f,
                     tgt_lang=tgt_lang_f,
                     utt_id=self._utt_id,
+                    provisional=prov,
                 )
             )
         if self.utt_t0:
@@ -1534,6 +1646,7 @@ class DualTrackEngine:
                                 f"--- 语义快切 (sil={sil_now:.2f}s >= {fast_sil:.2f}s) ---"
                             )
                             self.endpoint.reset()
+                            return self._finalize_utt(seg, mute_cb=mute_cb)
             if seg is None:
                 return None
 

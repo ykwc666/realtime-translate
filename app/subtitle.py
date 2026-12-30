@@ -23,14 +23,22 @@ from pathlib import Path
 from typing import Any
 
 from . import config
-from .event_bus import DraftMtEvent, EventBus, FinalEvent, PartialEvent, ReadyStatusEvent
+from .event_bus import (
+    DraftMtEvent,
+    EventBus,
+    FinalEvent,
+    FinalRefineEvent,
+    PartialEvent,
+    ReadyStatusEvent,
+)
 
 DEFAULT_SUBTITLE_PATH = Path(config.ROOT) / "data" / "live" / "subtitle.json"
 # 含 last 共 6 条：页面跳过 last.t 后历史最多仍显示 5 条
 _HISTORY_MAX = 6
 _HISTORY_DISK_MAX = 30
+_SESSION_HISTORY_MAX = 500
 _IDLE_GAP_SEC = 3.0
-_QUEUE_MAX = 16
+_QUEUE_MAX = 32
 
 
 def _normalize_bilingual(
@@ -113,9 +121,11 @@ class SubtitleWriter:
         self._q: queue.Queue[tuple | None] = queue.Queue(maxsize=_QUEUE_MAX)
         self._last: dict[str, Any] | None = None
         self._history: list[dict[str, Any]] = []
+        self._full_history: list[dict[str, Any]] = []
         self._partials: dict[str, dict[str, str]] = {}
         self._ready: dict[str, str] = {}
         self._t_seq = 0  # 保证 final.t 唯一（页面按 t 跳过 last）
+        self._closed = False
         self._snap_lock = threading.Lock()
         self._snap_cond = threading.Condition(self._snap_lock)
         self._snap_version = 0
@@ -145,9 +155,18 @@ class SubtitleWriter:
                 self.set_ready(ev.component, ev.status)
             elif isinstance(ev, DraftMtEvent):
                 self.set_draft(ev.channel, ev.src, ev.draft_tgt, ev.src_lang)
+            elif isinstance(ev, FinalRefineEvent):
+                self.refine_channel(
+                    ev.utt_id,
+                    ev.channel,
+                    ev.tgt,
+                    src_lang=ev.src_lang,
+                    tgt_lang=ev.tgt_lang,
+                    done=ev.done,
+                )
 
         self._unsub_bus = bus.subscribe(
-            _on_event, event_types=(ReadyStatusEvent, DraftMtEvent)
+            _on_event, event_types=(ReadyStatusEvent, DraftMtEvent, FinalRefineEvent)
         )
 
     def _offer(self, item: tuple | None) -> None:
@@ -195,11 +214,53 @@ class SubtitleWriter:
         tgt: str,
         src_lang: str = "zh",
         tgt_lang: str = "en",
+        *,
+        utt_id: int = 0,
+        provisional: bool = False,
     ) -> None:
         ch = "peer" if channel == "peer" else "me"
         self._offer(
-            ("final_ch", ch, str(src or ""), str(tgt or ""), src_lang, tgt_lang, time.time())
+            (
+                "final_ch",
+                ch,
+                str(src or ""),
+                str(tgt or ""),
+                src_lang,
+                tgt_lang,
+                time.time(),
+                int(utt_id or 0),
+                bool(provisional),
+            )
         )
+
+    def refine_channel(
+        self,
+        utt_id: int,
+        channel: str,
+        tgt: str,
+        *,
+        src_lang: str = "zh",
+        tgt_lang: str = "en",
+        done: bool = True,
+    ) -> None:
+        ch = "peer" if channel == "peer" else "me"
+        self._offer(
+            (
+                "refine_ch",
+                int(utt_id or 0),
+                ch,
+                str(tgt or ""),
+                src_lang,
+                tgt_lang,
+                bool(done),
+                time.time(),
+            )
+        )
+
+    def get_full_history(self) -> list[dict[str, Any]]:
+        """返回完整会话历史（旧→新，供 /api/history 全文检索与完整导出）。"""
+        with self._snap_lock:
+            return [dict(e) for e in self._full_history]
 
     def set_ready(self, component: str, status: str) -> None:
         self._offer(("ready", str(component), str(status), time.time()))
@@ -232,6 +293,9 @@ class SubtitleWriter:
         self.idle()
         self._offer(None)
         self._thread.join(timeout=5.0)
+        with self._snap_cond:
+            self._closed = True
+            self._snap_cond.notify_all()
 
     def _publish_state(self, st: SubtitleState) -> None:
         raw = json.dumps(st.to_dict(), ensure_ascii=False, separators=(",", ":"))
@@ -352,6 +416,8 @@ class SubtitleWriter:
                     item[5],
                     float(item[6]),
                 )
+                utt_id = int(item[7]) if len(item) > 7 else 0
+                provisional = bool(item[8]) if len(item) > 8 else False
                 self._t_seq += 1
                 ts = ts + self._t_seq * 1e-6
                 zh, en, s_lang, t_lang = _normalize_bilingual(src, tgt, src_lang, tgt_lang)
@@ -365,9 +431,17 @@ class SubtitleWriter:
                     "src_lang": s_lang,
                     "tgt_lang": t_lang,
                 }
+                if utt_id:
+                    entry["utt_id"] = utt_id
+                if provisional:
+                    entry["provisional"] = True
                 self._partials.pop(ch, None)
                 self._last = entry
                 self._history = [entry, *self._history][:_HISTORY_DISK_MAX]
+                with self._snap_lock:
+                    self._full_history.append(dict(entry))
+                    if len(self._full_history) > _SESSION_HISTORY_MAX:
+                        self._full_history = self._full_history[-_SESSION_HISTORY_MAX:]
                 cur_state = "final"
                 st = SubtitleState(
                     ts=ts,
@@ -380,6 +454,52 @@ class SubtitleWriter:
                 )
                 self._publish_state(st)
                 idle_deadline = time.time() + _IDLE_GAP_SEC
+            elif kind == "refine_ch":
+                utt_id, ch, new_tgt, src_lang, tgt_lang, done, ts = (
+                    int(item[1]),
+                    item[2],
+                    item[3],
+                    item[4],
+                    item[5],
+                    bool(item[6]),
+                    float(item[7]),
+                )
+                updated = False
+
+                def _patch_entry(e: dict[str, Any]) -> None:
+                    src_e = str(e.get("src") or "")
+                    zh, en, s_lang, t_lang = _normalize_bilingual(src_e, new_tgt, src_lang, tgt_lang)
+                    e["tgt"] = new_tgt
+                    e["zh"] = zh
+                    e["en"] = en
+                    e["src_lang"] = s_lang
+                    e["tgt_lang"] = t_lang
+                    e["provisional"] = not done
+
+                for e in self._history:
+                    if e.get("utt_id") == utt_id and e.get("channel") == ch:
+                        _patch_entry(e)
+                        updated = True
+                        break
+                if self._last is not None and self._last.get("utt_id") == utt_id and self._last.get("channel") == ch:
+                    _patch_entry(self._last)
+                    updated = True
+                with self._snap_lock:
+                    for e in reversed(self._full_history):
+                        if e.get("utt_id") == utt_id and e.get("channel") == ch:
+                            _patch_entry(e)
+                            break
+                if updated:
+                    st = SubtitleState(
+                        ts=ts,
+                        state=cur_state,
+                        partial_zh=self._active_partial_text() if cur_state == "speaking" else "",
+                        last=self._last,
+                        history=list(self._history[:_HISTORY_MAX]),
+                        partials={k: dict(v) for k, v in self._partials.items()},
+                        ready=dict(self._ready),
+                    )
+                    self._publish_state(st)
             else:
                 continue
 

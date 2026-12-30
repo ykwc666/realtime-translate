@@ -225,6 +225,49 @@ class Translator:
             translated = self.glossary.apply_exact_hints(text, translated, direction=direction)
         return translated, raw, False
 
+    def refine_with_llm(
+        self,
+        text: str,
+        src_lang: str,
+        tgt_lang: str,
+        *,
+        channel: str = "me",
+        on_token: Callable[[str], None] | None = None,
+    ) -> str | None:
+        """后台异步 LLM 精修（不阻塞音频线程）；失败返回 None。"""
+        text = (text or "").strip()
+        if not text:
+            return None
+        ctx_turns = self.memory.recent() if self.memory is not None else []
+        direction = f"{src_lang}-{tgt_lang}"
+        gloss_hits = (
+            self.glossary.match_relevant(text, direction=direction)
+            if self.glossary is not None
+            else []
+        )
+        try:
+            res = self._get_llm().translate(
+                text,
+                src_lang,
+                tgt_lang,
+                context_turns=ctx_turns,
+                glossary_entries=gloss_hits,
+                on_token=on_token,
+            )
+            refined = (res.text or "").strip()
+            if refined:
+                self._record_memory(
+                    channel=channel,
+                    src_lang=src_lang,
+                    tgt_lang=tgt_lang,
+                    src=text,
+                    tgt=refined,
+                )
+                return refined
+        except LlmError as exc:
+            print(f"[MT async refine skipped] {exc}")
+        return None
+
     def _record_memory(
         self,
         *,

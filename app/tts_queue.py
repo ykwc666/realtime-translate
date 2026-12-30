@@ -91,9 +91,11 @@ class TtsQueue:
         mute_cb: Callable[[bool], None] | None = None,
         enabled: bool = True,
         on_play_event: Callable[[TtsPlayEvent], None] | None = None,
+        loopback_mute_cb: Callable[[bool], None] | None = None,
     ) -> None:
         self.tts = tts
         self.mute_cb = mute_cb
+        self.loopback_mute_cb = loopback_mute_cb
         self.enabled = enabled and tts is not None
         self.on_play_event = on_play_event
         self.stats = TtsQueueStats()
@@ -111,6 +113,9 @@ class TtsQueue:
 
     def set_mute_cb(self, mute_cb: Callable[[bool], None] | None) -> None:
         self.mute_cb = mute_cb
+
+    def set_loopback_mute_cb(self, loopback_mute_cb: Callable[[bool], None] | None) -> None:
+        self.loopback_mute_cb = loopback_mute_cb
 
     def set_on_play_event(
         self, cb: Callable[[TtsPlayEvent], None] | None
@@ -218,8 +223,13 @@ class TtsQueue:
             mute_mic = bool(getattr(config, "TTS_MUTE_MIC", False)) and (
                 self.mute_cb is not None
             )
+            mute_lb = bool(getattr(config, "LOOPBACK_MUTE_ON_TTS", True)) and (
+                self.loopback_mute_cb is not None
+            )
             if mute_mic:
                 self.mute_cb(True)
+            if mute_lb:
+                self.loopback_mute_cb(True)
             interrupted = False
             try:
                 if not self._alive(item):
@@ -304,14 +314,17 @@ class TtsQueue:
                     )
                 )
             finally:
-                if mute_mic:
+                if mute_mic or mute_lb:
                     if not bool(getattr(config, "FINALIZE_WAIT_TTS", True)):
                         pad = float(
                             getattr(config, "PLAYBACK_MUTE_PAD_SEC", 0.0) or 0.0
                         )
                         if pad > 0:
                             time.sleep(pad)
-                    self.mute_cb(False)
+                    if mute_mic and self.mute_cb is not None:
+                        self.mute_cb(False)
+                    if mute_lb and self.loopback_mute_cb is not None:
+                        self.loopback_mute_cb(False)
                 with self._lock:
                     self._pending = max(0, self._pending - 1)
                     if self._pending == 0 and self._q.empty() and pref_job is None:

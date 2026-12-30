@@ -6,6 +6,7 @@
 from __future__ import annotations
 
 import collections
+import queue
 import threading
 
 import numpy as np
@@ -58,10 +59,17 @@ class SoftwareAec:
         self._ref_q: collections.deque[float] = collections.deque(
             maxlen=self.sample_rate * 5
         )
+        # 无锁参考帧入队：PortAudio 播放回调仅 put_nowait，绝不持锁或重采样
+        self._pending_ref_q: queue.SimpleQueue[tuple[np.ndarray, int]] = queue.SimpleQueue()
         self._lock = threading.Lock()
         self.last_erle_db: float = 0.0
 
     def reset(self) -> None:
+        while True:
+            try:
+                self._pending_ref_q.get_nowait()
+            except queue.Empty:
+                break
         with self._lock:
             self._weights.fill(0.0)
             self._hist.fill(0.0)
@@ -69,13 +77,21 @@ class SoftwareAec:
             self.last_erle_db = 0.0
 
     def feed_reference(self, samples: np.ndarray, sample_rate: int | None = None) -> None:
+        """无锁投递参考 PCM（可在 PortAudio 实时回调中安全调用）。"""
         arr = np.asarray(samples, dtype=np.float32).reshape(-1)
         if arr.size == 0:
             return
         sr = int(sample_rate or self.sample_rate)
-        if sr != self.sample_rate:
-            arr = _resample_linear(arr, sr, self.sample_rate)
-        with self._lock:
+        self._pending_ref_q.put_nowait((arr.copy(), sr))
+
+    def _drain_pending_refs_unlocked(self) -> None:
+        while True:
+            try:
+                arr, sr = self._pending_ref_q.get_nowait()
+            except queue.Empty:
+                break
+            if sr != self.sample_rate:
+                arr = _resample_linear(arr, sr, self.sample_rate)
             self._ref_q.extend(arr.tolist())
 
     def _pop_reference(self, n: int) -> np.ndarray:
@@ -106,6 +122,7 @@ class SoftwareAec:
                 else:
                     ref = ref[:n]
             else:
+                self._drain_pending_refs_unlocked()
                 if len(self._ref_q) == 0:
                     return mic.copy()
                 ref = self._pop_reference(n)

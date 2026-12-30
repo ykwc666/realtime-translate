@@ -48,6 +48,21 @@ class FinalEvent:
     utt_id: int = 0
     engine: str = "ct2"
     fallback_used: bool = False
+    provisional: bool = False
+
+
+@dataclass(frozen=True)
+class FinalRefineEvent:
+    """两阶段乐观上屏：按 utt_id 原地流式替换/精修已定稿译文。"""
+
+    utt_id: int
+    channel: str  # me | peer
+    src: str
+    tgt: str
+    src_lang: str = "zh"
+    tgt_lang: str = "en"
+    done: bool = True
+    ts: float = field(default_factory=time.time)
 
 
 @dataclass(frozen=True)
