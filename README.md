@@ -36,7 +36,9 @@ cd /d D:\xuanjian\realtime-translate
 ```
 
 产物：`data/sessions/<id>/transcript.md`（双语）、`transcript.srt`、`transcript.jsonl`。  
-注意：只对 `vad` / `duplex` 录的会话有效；`dualsim` 回放不落 `mic_raw`，不能用 `--post`。
+注意：只对 `vad` / `duplex` 录的会话有效；`dualsim` 回放不落 `mic_raw`，不能用 `--post`。  
+重译会覆盖同名产物；覆盖前旧稿自动改名留档（`transcript.md.<时间戳>.bak`，srt / jsonl / report 同样），
+不会静默丢上一版。
 
 成功时你会看到：终端打印重译进度，并写出上述文件；`report.json` 里有句数与对照摘要。
 
@@ -50,6 +52,12 @@ cd /d D:\xuanjian\realtime-translate
 成功时你会看到：终端逐句打出 `[utt] src=... | tgt=...`，无 TTS 播报。
 
 也可双击仓库根目录的 `start.bat`（等同第 1 条：自动开字幕页 + VAD）。
+
+想把输出留成日志也可以（`run.py` 启动时已把 stdout/stderr 固定成 UTF-8，重定向不会再撞编码）：
+
+```bat
+.venv\Scripts\python.exe run.py --mode vad --subtitle-serve > cache\run.log 2>&1
+```
 
 ## 三、屏幕怎么读
 

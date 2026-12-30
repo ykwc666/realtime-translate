@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 import statistics
 import subprocess
 import sys
@@ -144,6 +145,8 @@ def _arm_subprocess(*, with_probe: bool) -> dict:
         encoding="utf-8",
         errors="replace",
         check=False,
+        # 子进程 stdout 是管道：不显式指定时会按 cp936 编码，父进程按 utf-8 读会乱码
+        env={**os.environ, "PYTHONIOENCODING": "utf-8"},
     )
     if proc.returncode != 0:
         raise RuntimeError(

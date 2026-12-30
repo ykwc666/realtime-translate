@@ -10,7 +10,23 @@ import sys
 from app.config import setup_env
 
 
+def _harden_stdio() -> None:
+    """把 stdout/stderr 固定成 UTF-8。
+
+    重定向到文件或管道时，Python 默认用系统 ANSI 代码页（中文 Windows = cp936）；
+    输出里一旦出现 GBK 没有的字符（历史上是 `↔`）就会抛 UnicodeEncodeError，
+    `run.py > out.log 2>&1`、gate 子进程、soak 采集全部在加载模型阶段直接挂掉。
+    控制台交互本来走 UTF-8（PEP 528），这里统一后两边一致。
+    """
+    for stream in (sys.stdout, sys.stderr):
+        try:
+            stream.reconfigure(encoding="utf-8", errors="replace")
+        except (AttributeError, ValueError, OSError):
+            pass
+
+
 def main(argv: list[str] | None = None) -> int:
+    _harden_stdio()
     setup_env()
     parser = argparse.ArgumentParser(description="中英半双工实时翻译（本地 CPU）")
     parser.add_argument(

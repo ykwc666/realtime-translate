@@ -87,7 +87,7 @@ class Translator:
             intra_threads=threads,
         )
         print(
-            f"[load] MT 中↔英 就绪 {(time.perf_counter() - t0):.1f}s",
+            f"[load] MT 中<->英 就绪 {(time.perf_counter() - t0):.1f}s",
             flush=True,
         )
 

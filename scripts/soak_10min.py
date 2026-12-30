@@ -10,6 +10,7 @@ Samples on an adaptive wall-clock interval into cache/soak/samples.jsonl.
 from __future__ import annotations
 
 import json
+import os
 import re
 import subprocess
 import sys
@@ -282,6 +283,8 @@ def main() -> int:
         encoding="utf-8",
         errors="replace",
         bufsize=1,
+        # 子进程 stdout 是管道：不指定时会按 cp936 编码，父进程按 utf-8 读会乱码
+        env={**os.environ, "PYTHONIOENCODING": "utf-8"},
     )
     assert proc.stdout is not None
     child = psutil.Process(proc.pid)

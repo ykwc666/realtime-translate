@@ -447,12 +447,40 @@ def _fmt_ts(sec: float) -> str:
     return f"{m:02d}:{s:06.3f}".replace(".", ",")
 
 
+_OUTPUT_NAMES = ("transcript.md", "transcript.srt", "transcript.jsonl", "report.json")
+
+
+def _backup_previous_outputs(out_dir: Path) -> list[Path]:
+    """重译会覆盖同名产物；覆盖前把旧稿改名留档，绝不静默丢数据。
+
+    改名而不是复制：会话目录里 wav 才是原始数据，旧稿留在同一目录便于对照，
+    `--post` 连跑多次也只增加几个 <name>.<时间戳>.bak。
+    """
+    stamp = time.strftime("%Y%m%d-%H%M%S")
+    saved: list[Path] = []
+    for name in _OUTPUT_NAMES:
+        src = out_dir / name
+        if not src.is_file():
+            continue
+        dst = src.with_name(f"{name}.{stamp}.bak")
+        try:
+            src.replace(dst)
+        except OSError as exc:  # noqa: BLE001
+            print(f"[post] 旧稿备份失败（继续覆盖）：{src} -> {exc}")
+            continue
+        saved.append(dst)
+    if saved:
+        print("[post] 旧稿已留档：" + "，".join(p.name for p in saved))
+    return saved
+
+
 def write_outputs(
     out_dir: Path,
     segments: list[Segment],
     report: dict[str, Any],
 ) -> None:
     out_dir.mkdir(parents=True, exist_ok=True)
+    _backup_previous_outputs(out_dir)
     md_lines = [
         "| t0–t1 | 原文 | 译文 |",
         "|---|---|---|",

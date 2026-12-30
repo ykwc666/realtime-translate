@@ -31,4 +31,26 @@ cd /d D:\xuanjian\realtime-translate
 ```
 
 
-结果: **GATE_REALTIME_OK**
+结果: **GATE_REALTIME_OK**（2026-11-11 存档读数，勿改）
+
+---
+
+## 2026-11-26 复跑记录（不替换上面的存档）
+
+**先修了一个让尺子跑不起来的问题**：`app/translate.py` 的启动日志含 `↔`，
+在重定向/管道下 stdout 按 cp936 编码 → `UnicodeEncodeError`，`--arm` 子进程必崩。
+已改 ASCII（`中<->英`），并让 `run.py` 启动时把 stdout/stderr 固定成 UTF-8；
+gate / soak 给子进程补 `PYTHONIOENCODING=utf-8`。**尺子现在能跑完并写出本报告。**
+
+**但 3% 闸值在本机当前噪声下判不出**：
+
+| 项 | 读数 |
+|---|---|
+| A/A 对照（同一 `--arm off` 跑 6 次） | wall 2.610–2.952s，**相对中位摆幅 5.78%** |
+| 复跑 1（repeat=1） | median Δ 5.27%，FAIL |
+| 复跑 2（repeat=2） | campaign1 Δ 3.20%、campaign2 Δ 3.52%、p50_off 复现差 3.56%，FAIL |
+| 符号 | 两个 campaign 的 Δ 符号不一致（on 有时更快）→ 噪声，不是 probe 成本 |
+
+结论：**不是 probe 回归，是阈值低于量测噪声地板**（A/A 已有 5.8%）。
+若要继续用这把尺子，二选一：把闸值抬到噪声地板之上（≥6%）并 bump 名字；
+或在 gate 里加一对 A/A 对照，闸值取 `max(3%, A/A 噪声)`。**在定案前，别用本闸的 PASS/FAIL 判产品好坏。**
