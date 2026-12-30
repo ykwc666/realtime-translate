@@ -67,14 +67,7 @@ def _pct(vals: list[float], p: float) -> float:
     return round(s[idx], 1)
 
 
-def main() -> int:
-    gguf = Path(config.MT_LOCAL_GGUF_PATH)
-    if not gguf.is_file():
-        print(f"ERROR: 缺少本地模型 {gguf}", file=sys.stderr)
-        return 2
-
-    print(f"[bench] 加载 CT2 Opus-MT 与本地 LLM: {gguf.name}", flush=True)
-    mem_ct2 = DialogueMemory(max_turns=5)
+def _run_one_model(gguf: Path, tr_ct2: Translator, mslt: list[dict]) -> dict:
     mem_llm = DialogueMemory(max_turns=5)
     gs = GlossaryStore(ROOT / "cache" / "_bench_glossary.json")
     gs.path.unlink(missing_ok=True)
@@ -84,23 +77,20 @@ def main() -> int:
     gs.add("网关", "API gateway", lang="zh-en")
     gs.add("压测", "load testing", lang="zh-en")
 
+    print(f"\n================ {gguf.name} ================", flush=True)
     t_load0 = time.perf_counter()
     llm = LocalLlamaTranslator(gguf, n_threads=6, n_ctx=2048)
     try:
         llm._ensure_loaded()
         llm_load_sec = round(time.perf_counter() - t_load0, 2)
-
-        tr_ct2 = Translator(engine="ct2", memory=mem_ct2, glossary=None)
         tr_llm = Translator(engine="llm", memory=mem_llm, glossary=gs, llm_client=llm)
 
         # 预热一次
-        _ = tr_ct2.translate("你好", src_lang="zh", record_memory=False)
         _ = tr_llm.translate("你好", src_lang="zh", record_memory=False)
 
-        print("\n=== Suite 1: 上下文 / 同音纠错 / 术语表 ===", flush=True)
         suite1_rows = []
         for c in _SUITE1:
-            r_ct2 = tr_ct2.translate(c["src"], src_lang=c["src_lang"], channel=c["channel"])
+            r_ct2 = tr_ct2.translate(c["src"], src_lang=c["src_lang"], channel=c["channel"], record_memory=False)
             r_llm = tr_llm.translate(c["src"], src_lang=c["src_lang"], channel=c["channel"])
             row = {
                 "channel": c["channel"],
@@ -113,13 +103,9 @@ def main() -> int:
                 "llm_fallback": r_llm.fallback_used,
             }
             suite1_rows.append(row)
-            print(f"SRC: {c['src']}")
-            print(f"  CT2 ({row['ct2_ms']:>5.1f}ms): {row['ct2']}")
-            print(f"  LLM ({row['llm_ms']:>5.1f}ms): {row['llm']}\n", flush=True)
+            print(f"[S1] {c['src']}\n  LLM ({row['llm_ms']:>6.1f}ms): {row['llm']}", flush=True)
 
-        print("=== Suite 2: MSLT 真实对话抽样 ===", flush=True)
         suite2_rows = []
-        mslt = _load_mslt_sample(6)
         for c in mslt:
             r_ct2 = tr_ct2.translate(c["src"], src_lang=c["src_lang"], record_memory=False)
             r_llm = tr_llm.translate(c["src"], src_lang=c["src_lang"], record_memory=False)
@@ -134,12 +120,8 @@ def main() -> int:
                 "llm_fallback": r_llm.fallback_used,
             }
             suite2_rows.append(row)
-            print(f"[{c['dir']}] SRC: {c['src']}")
-            print(f"  REF : {c['ref']}")
-            print(f"  CT2 ({row['ct2_ms']:>5.1f}ms): {row['ct2']}")
-            print(f"  LLM ({row['llm_ms']:>5.1f}ms): {row['llm']}\n", flush=True)
+            print(f"[S2 {c['dir']}] ({row['llm_ms']:>6.1f}ms): {row['llm']}", flush=True)
 
-        print("=== Suite 3: 本地 MeetingCopilot ===", flush=True)
         copilot = MeetingCopilot(mem_llm, gs, llm_client=llm)
         t_s = time.perf_counter()
         summary = copilot.summarize_recent(window_sec=600.0)
@@ -147,14 +129,14 @@ def main() -> int:
         t_r = time.perf_counter()
         replies = copilot.suggest_replies(3)
         rep_ms = round((time.perf_counter() - t_r) * 1000.0, 1)
-        print(f"SUMMARY ({sum_ms}ms, used_llm={summary['used_llm']}): {json.dumps(summary, ensure_ascii=False)}")
-        print(f"REPLIES ({rep_ms}ms, used_llm={replies['used_llm']}): {json.dumps(replies, ensure_ascii=False)}")
+        print(f"[COPILOT SUMMARY {sum_ms}ms used_llm={summary['used_llm']}]: {summary['summary']}", flush=True)
+        print(f"[COPILOT REPLIES {rep_ms}ms used_llm={replies['used_llm']}]: {json.dumps(replies['replies'], ensure_ascii=False)}", flush=True)
 
         all_ct2_ms = [r["ct2_ms"] for r in suite1_rows + suite2_rows]
         all_llm_ms = [r["llm_ms"] for r in suite1_rows + suite2_rows]
-        report = {
+        return {
             "model": gguf.name,
-            "runtime": "llama-server.exe b13810 (win-cpu-x64)",
+            "runtime": "llama-server.exe b13810 (win-cpu-x64, no-think, kv-prefix)",
             "llm_load_sec": llm_load_sec,
             "latency": {
                 "ct2_p50_ms": _pct(all_ct2_ms, 0.5),
@@ -170,13 +152,51 @@ def main() -> int:
             "suite2_mslt": suite2_rows,
             "suite3_copilot": {"summary": summary, "replies": replies},
         }
-        out_p = ROOT / "docs" / "ab_local_llm_qwen25_15b.json"
-        out_p.write_text(json.dumps(report, ensure_ascii=False, indent=2), encoding="utf-8")
-        print(f"\n[bench] 报告已写入 -> {out_p}")
-        print(f"[bench] LATENCY: {json.dumps(report['latency'], ensure_ascii=False)}")
-        return 0
     finally:
         llm.close()
+
+
+def main() -> int:
+    import argparse
+
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--models", type=str, default="", help="逗号分隔 GGUF 文件名或路径；空=默认模型")
+    ap.add_argument("--out", type=str, default="", help="输出 JSON 路径")
+    args = ap.parse_args()
+
+    if args.models.strip():
+        targets = []
+        for item in args.models.split(","):
+            p = Path(item.strip())
+            if not p.is_file():
+                p = config.MODELS_DIR / "llm" / item.strip()
+            if not p.is_file():
+                print(f"ERROR: 缺少本地模型 {p}", file=sys.stderr)
+                return 2
+            targets.append(p)
+    else:
+        gguf = Path(config.MT_LOCAL_GGUF_PATH)
+        if not gguf.is_file():
+            print(f"ERROR: 缺少本地模型 {gguf}", file=sys.stderr)
+            return 2
+        targets = [gguf]
+
+    tr_ct2 = Translator(engine="ct2", memory=DialogueMemory(max_turns=5), glossary=None)
+    _ = tr_ct2.translate("你好", src_lang="zh", record_memory=False)
+    mslt = _load_mslt_sample(6)
+
+    if len(targets) == 1:
+        report = _run_one_model(targets[0], tr_ct2, mslt)
+        out_p = Path(args.out) if args.out else (ROOT / "docs" / "ab_local_llm_qwen25_15b.json")
+    else:
+        report = {
+            "models": {p.name: _run_one_model(p, tr_ct2, mslt) for p in targets},
+        }
+        out_p = Path(args.out) if args.out else (ROOT / "docs" / "ab_local_llm_qwen35.json")
+
+    out_p.write_text(json.dumps(report, ensure_ascii=False, indent=2), encoding="utf-8")
+    print(f"\n[bench] 报告已写入 -> {out_p}")
+    return 0
 
 
 if __name__ == "__main__":

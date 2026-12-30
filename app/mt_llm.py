@@ -10,6 +10,7 @@ from __future__ import annotations
 import atexit
 import json
 import os
+import re
 import socket
 import subprocess
 import sys
@@ -45,6 +46,7 @@ class LlmMtConfig:
     model: str = "qwen2.5:1.5b"
     timeout_sec: float = 2.5
     temperature: float = 0.1
+    disable_thinking: bool = False
 
     @classmethod
     def from_env_and_config(cls) -> "LlmMtConfig":
@@ -79,11 +81,24 @@ class LlmTranslateResult:
     prompt_messages: list[dict[str, str]]
 
 
+_THINK_BLOCK_RE = re.compile(r"<think>[\s\S]*?</think>", re.I)
+
+
 def _clean_llm_output(text: str) -> str:
-    s = (text or "").strip()
+    s = _THINK_BLOCK_RE.sub("", text or "").strip()
+    if "<think>" in s:
+        s = s.split("<think>", 1)[0].strip()
     if len(s) >= 2 and ((s[0] == '"' and s[-1] == '"') or (s[0] == "'" and s[-1] == "'")):
         s = s[1:-1].strip()
     return s
+
+
+# 100% 静态固定前缀，让 llama-server --cache-reuse 最大化命中 KV-Cache
+_STATIC_INTERPRETER_SYSTEM_PROMPT = (
+    "Real-time ZH<->EN spoken interpreter. "
+    "Fix obvious ASR homophone errors using context, strictly obey glossary terms, "
+    "and output ONLY the natural spoken translation without quotes or notes."
+)
 
 
 def build_translation_messages(
@@ -94,23 +109,18 @@ def build_translation_messages(
     context_turns: list[Turn] | None = None,
     glossary_entries: list[dict[str, str]] | None = None,
 ) -> list[dict[str, str]]:
-    src_name = "Chinese" if src_lang == "zh" else "English"
     tgt_name = "English" if tgt_lang == "en" else "Chinese"
-    sys_parts = [
-        f"You are a real-time spoken {src_name}-to-{tgt_name} interpreter.",
-        "Implicitly fix obvious ASR homophone or recognition errors using the conversation context.",
-        "Preserve meaning, tone, pronouns, and terminology consistently.",
-        f"Output ONLY the natural spoken {tgt_name} translation, with no explanations, quotes, or prefixes.",
-    ]
+    user_parts: list[str] = []
     if glossary_entries:
-        g_lines = [f"- {e['src']} => {e['tgt']}" for e in glossary_entries]
-        sys_parts.append("Mandatory glossary:\n" + "\n".join(g_lines))
+        g_lines = [f"{e['src']}=>{e['tgt']}" for e in glossary_entries]
+        user_parts.append("Glossary: " + "; ".join(g_lines))
     if context_turns:
         c_lines = [f"[{t.role_label()}] {t.src} -> {t.tgt}" for t in context_turns]
-        sys_parts.append("Recent conversation context:\n" + "\n".join(c_lines))
+        user_parts.append("Context:\n" + "\n".join(c_lines))
+    user_parts.append(f"Translate to {tgt_name}:\n{text}")
     return [
-        {"role": "system", "content": "\n\n".join(sys_parts)},
-        {"role": "user", "content": text},
+        {"role": "system", "content": _STATIC_INTERPRETER_SYSTEM_PROMPT},
+        {"role": "user", "content": "\n\n".join(user_parts)},
     ]
 
 
@@ -154,6 +164,8 @@ class LlmTranslator:
             "max_tokens": int(max_tokens),
             "stream": bool(stream),
         }
+        if self.cfg.disable_thinking:
+            payload["chat_template_kwargs"] = {"enable_thinking": False}
         to = self.cfg.timeout_sec if timeout_sec is None else float(timeout_sec)
         try:
             resp = self._session.post(
@@ -348,6 +360,10 @@ class LocalLlamaTranslator:
                 str(self.n_ctx),
                 "--cache-reuse",
                 "256",
+                "--reasoning",
+                "off",
+                "--reasoning-budget",
+                "0",
             ]
             kwargs: dict[str, Any] = {
                 "stdout": subprocess.DEVNULL,
@@ -391,6 +407,7 @@ class LocalLlamaTranslator:
                         model=self.model_path.name,
                         timeout_sec=local_timeout,
                         temperature=self.temperature,
+                        disable_thinking=True,
                     )
                 )
                 self._load_error = None

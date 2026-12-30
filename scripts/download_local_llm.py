@@ -1,9 +1,14 @@
-"""下载本地量化 LLM（Qwen2.5-1.5B-Instruct Q4_K_M GGUF）及官方 llama-server.exe（win-cpu-x64）。
+"""下载本地量化 LLM GGUF 及官方 llama-server.exe（win-cpu-x64）。
 
-模型优先走 ModelScope 直连；llama.cpp 二进制走 GitHub Releases（自动解包到 models/llm/bin/）。
+支持模型：
+  --model qwen3.5-0.8b   (unsloth/Qwen3.5-0.8B-GGUF)
+  --model qwen3.5-2b     (unsloth/Qwen3.5-2B-GGUF)
+  --model qwen2.5-1.5b   (Qwen/Qwen2.5-1.5B-Instruct-GGUF)
+  --model all            下载全部
 """
 from __future__ import annotations
 
+import argparse
 import shutil
 import sys
 import time
@@ -16,30 +21,75 @@ ROOT = Path(__file__).resolve().parents[1]
 TARGET_DIR = ROOT / "models" / "llm"
 BIN_DIR = TARGET_DIR / "bin"
 SERVER_EXE = BIN_DIR / "llama-server.exe"
-FILENAME = "qwen2.5-1.5b-instruct-q4_k_m.gguf"
-TARGET_PATH = TARGET_DIR / FILENAME
-MIN_VALID_BYTES = 900 * 1024 * 1024
 
 LLAMA_CPP_ZIP_URL = (
     "https://github.com/ggml-org/llama.cpp/releases/download/b13810/"
     "llama-b13810-bin-win-cpu-x64.zip"
 )
 
-SOURCES = [
-    (
-        "ModelScope-direct",
-        "https://modelscope.cn/models/Qwen/Qwen2.5-1.5B-Instruct-GGUF/resolve/master/qwen2.5-1.5b-instruct-q4_k_m.gguf",
-        False,
-    ),
-    (
-        "HuggingFace-default",
-        "https://huggingface.co/Qwen/Qwen2.5-1.5B-Instruct-GGUF/resolve/main/qwen2.5-1.5b-instruct-q4_k_m.gguf",
-        True,
-    ),
-]
+MODELS: dict[str, dict] = {
+    "qwen3.5-0.8b": {
+        "filename": "Qwen3.5-0.8B-Q4_K_M.gguf",
+        "min_bytes": 350 * 1024 * 1024,
+        "sources": [
+            (
+                "ModelScope-direct",
+                "https://modelscope.cn/models/unsloth/Qwen3.5-0.8B-GGUF/resolve/master/Qwen3.5-0.8B-Q4_K_M.gguf",
+                False,
+            ),
+            (
+                "HuggingFace-default",
+                "https://huggingface.co/unsloth/Qwen3.5-0.8B-GGUF/resolve/main/Qwen3.5-0.8B-Q4_K_M.gguf",
+                True,
+            ),
+        ],
+    },
+    "qwen3.5-2b": {
+        "filename": "Qwen3.5-2B-Q4_K_M.gguf",
+        "min_bytes": 900 * 1024 * 1024,
+        "sources": [
+            (
+                "ModelScope-direct",
+                "https://modelscope.cn/models/unsloth/Qwen3.5-2B-GGUF/resolve/master/Qwen3.5-2B-Q4_K_M.gguf",
+                False,
+            ),
+            (
+                "HuggingFace-default",
+                "https://huggingface.co/unsloth/Qwen3.5-2B-GGUF/resolve/main/Qwen3.5-2B-Q4_K_M.gguf",
+                True,
+            ),
+        ],
+    },
+    "qwen2.5-1.5b": {
+        "filename": "qwen2.5-1.5b-instruct-q4_k_m.gguf",
+        "min_bytes": 900 * 1024 * 1024,
+        "sources": [
+            (
+                "ModelScope-direct",
+                "https://modelscope.cn/models/Qwen/Qwen2.5-1.5B-Instruct-GGUF/resolve/master/qwen2.5-1.5b-instruct-q4_k_m.gguf",
+                False,
+            ),
+            (
+                "HuggingFace-default",
+                "https://huggingface.co/Qwen/Qwen2.5-1.5B-Instruct-GGUF/resolve/main/qwen2.5-1.5b-instruct-q4_k_m.gguf",
+                True,
+            ),
+        ],
+    },
+}
 
 
-def _download_file(name: str, url: str, trust_env: bool, dst: Path, min_bytes: int) -> bool:
+def _is_valid_gguf(path: Path, min_bytes: int) -> bool:
+    if not path.is_file() or path.stat().st_size < min_bytes:
+        return False
+    try:
+        with path.open("rb") as f:
+            return f.read(4) == b"GGUF"
+    except OSError:
+        return False
+
+
+def _download_file(name: str, url: str, trust_env: bool, dst: Path, min_bytes: int, *, expect_gguf: bool = False) -> bool:
     part = dst.with_suffix(dst.suffix + ".part")
     sess = requests.Session()
     sess.trust_env = trust_env
@@ -66,15 +116,16 @@ def _download_file(name: str, url: str, trust_env: bool, dst: Path, min_bytes: i
                         spd = mb / max(0.01, now - t0)
                         total_mb = total / (1024 * 1024)
                         print(
-                            f"[download] {name}: {mb:.1f}/{total_mb:.1f} MB ({pct:.1f}%) {spd:.1f} MB/s",
+                            f"[download] {name} -> {dst.name}: {mb:.1f}/{total_mb:.1f} MB ({pct:.1f}%) {spd:.1f} MB/s",
                             flush=True,
                         )
                         last_log = now
-        if part.stat().st_size < min_bytes:
-            print(
-                f"[download] {name} 文件过小 ({part.stat().st_size} bytes)，放弃",
-                flush=True,
-            )
+        if expect_gguf:
+            if not _is_valid_gguf(part, min_bytes):
+                print(f"[download] {name} 校验失败（非有效 GGUF 或体积不足）", flush=True)
+                return False
+        elif part.stat().st_size < min_bytes:
+            print(f"[download] {name} 文件过小 ({part.stat().st_size} bytes)", flush=True)
             return False
         part.replace(dst)
         print(
@@ -98,16 +149,14 @@ def ensure_llama_server() -> bool:
     print(f"[extract] 解压到 {BIN_DIR} …", flush=True)
     with zipfile.ZipFile(zip_path, "r") as zf:
         zf.extractall(BIN_DIR)
-    # 兼容 zip 内可能嵌套子目录的情况
     if not SERVER_EXE.is_file():
         found = list(BIN_DIR.rglob("llama-server.exe"))
         if found:
             src_dir = found[0].parent
             for item in src_dir.iterdir():
                 dst = BIN_DIR / item.name
-                if dst.exists():
-                    continue
-                shutil.move(str(item), str(dst))
+                if not dst.exists():
+                    shutil.move(str(item), str(dst))
     try:
         zip_path.unlink(missing_ok=True)
     except OSError:
@@ -117,24 +166,39 @@ def ensure_llama_server() -> bool:
     return ok
 
 
-def main() -> int:
-    TARGET_DIR.mkdir(parents=True, exist_ok=True)
-    ok_model = TARGET_PATH.is_file() and TARGET_PATH.stat().st_size >= MIN_VALID_BYTES
-    if ok_model:
+def ensure_model(key: str) -> bool:
+    meta = MODELS[key]
+    dst = TARGET_DIR / meta["filename"]
+    min_b = int(meta["min_bytes"])
+    if _is_valid_gguf(dst, min_b):
         print(
-            f"[download] 已存在 {TARGET_PATH} ({TARGET_PATH.stat().st_size / (1024 * 1024):.1f} MB)，跳过模型下载",
+            f"[download] 已存在有效 GGUF {dst} ({dst.stat().st_size / (1024 * 1024):.1f} MB)，跳过",
             flush=True,
         )
-    else:
-        for name, url, trust_env in SOURCES:
-            if _download_file(name, url, trust_env, TARGET_PATH, MIN_VALID_BYTES):
-                ok_model = True
-                break
+        return True
+    for name, url, trust_env in meta["sources"]:
+        if _download_file(name, url, trust_env, dst, min_b, expect_gguf=True):
+            return True
+    return False
+
+
+def main(argv: list[str] | None = None) -> int:
+    ap = argparse.ArgumentParser(description="下载本地 LLM GGUF 与 llama-server.exe")
+    ap.add_argument(
+        "--model",
+        choices=[*MODELS.keys(), "all"],
+        default="qwen3.5-0.8b",
+        help="要下载的模型（默认 qwen3.5-0.8b）",
+    )
+    args = ap.parse_args(argv)
+    TARGET_DIR.mkdir(parents=True, exist_ok=True)
     ok_bin = ensure_llama_server()
-    if not (ok_model and ok_bin):
-        print(f"[download] 未全部就绪 model={ok_model} bin={ok_bin}", file=sys.stderr)
-        return 1
-    return 0
+    keys = list(MODELS.keys()) if args.model == "all" else [args.model]
+    ok_all = ok_bin
+    for k in keys:
+        if not ensure_model(k):
+            ok_all = False
+    return 0 if ok_all else 1
 
 
 if __name__ == "__main__":

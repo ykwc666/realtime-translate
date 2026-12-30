@@ -1,8 +1,9 @@
-# 纯本地进程内 LLM 混合翻译预设（CT2 极速初稿 + Qwen2.5-1.5B GGUF 精修）
+# 纯本地进程内 LLM 混合翻译预设（CT2 极速初稿 + Qwen3.5-0.8B GGUF 精修 + 智能短句路由）
 PROGRESSIVE_BOOT: true
 MT_ENGINE: hybrid
 MT_LLM_BACKEND: auto
 MT_CONTEXT_TURNS: 5
+MT_SMART_ROUTE_SIMPLE: true
 ENDPOINT_SEMANTIC_ENABLED: true
 ENDPOINT_FAST_SILENCE_SEC: 0.25
 STREAM_DRAFT_MT_ENABLED: true

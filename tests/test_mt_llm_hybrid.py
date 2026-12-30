@@ -84,8 +84,11 @@ def test_hybrid_emits_draft_streams_llm_and_bypasses_canned(tmp_path: Path, monk
         assert res.engine == "hybrid"
         assert res.fallback_used is False
 
+        all_prompt = "\n".join(m["content"] for m in _FakeSseLlmHandler.last_payload["messages"])
         sys_prompt = _FakeSseLlmHandler.last_payload["messages"][0]["content"]
-        assert "What about latency?" in sys_prompt
+        # KV-Cache 固定前缀：system 不得包含动态上下文
+        assert "What about latency?" not in sys_prompt
+        assert "What about latency?" in all_prompt
         assert len(mem) == 2
     finally:
         httpd.shutdown()
@@ -135,3 +138,18 @@ def test_glossary_http_api_crud(tmp_path: Path) -> None:
     finally:
         httpd.shutdown()
         httpd.server_close()
+
+
+def test_think_tag_stripped_and_smart_route(monkeypatch) -> None:
+    from app import config as cfg
+    from app.mt_llm import _clean_llm_output
+
+    assert _clean_llm_output("<think>Let me translate carefully.</think>Hello there.") == "Hello there."
+    assert _clean_llm_output('"<think>x</think>Good morning."') == "Good morning."
+
+    monkeypatch.setattr(cfg, "MT_SMART_ROUTE_SIMPLE", True)
+    tr = Translator(lazy_init=True, engine="llm")
+    monkeypatch.setattr(tr, "_translate_ct2_or_tf", lambda text, src, tgt: ("FAST_OK", "FAST_OK", False))
+    r = tr.translate("好的谢谢", src_lang="zh", record_memory=False)
+    assert r.text == "FAST_OK" and r.engine == "ct2" and r.fallback_used is False
+

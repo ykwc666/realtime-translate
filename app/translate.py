@@ -41,6 +41,21 @@ def detect_lang(text: str) -> str:
     return "zh"
 
 
+_ZH_PRONOUN_RE = re.compile(r"[它他她这那其]")
+_EN_PRONOUN_RE = re.compile(r"\b(?:it|this|that|they|them|he|she)\b", re.I)
+
+
+def _is_simple_short_utterance(text: str, src_lang: str) -> bool:
+    t = (text or "").strip()
+    if not t:
+        return True
+    core = re.sub(r"[。？！?!.，,、；;：:\s]+", "", t)
+    if src_lang == "zh":
+        return len(core) <= 6 and not _ZH_PRONOUN_RE.search(t)
+    words = [w for w in re.split(r"\s+", re.sub(r"[.?!,;:'\"]+", "", t).strip()) if w]
+    return len(words) <= 3 and not _EN_PRONOUN_RE.search(t)
+
+
 class Translator:
     def __init__(
         self,
@@ -265,6 +280,21 @@ class Translator:
             if self.glossary is not None
             else []
         )
+        # 智能短句路由：无术语且无指代的极短口语直走极速 CT2/TM
+        if (
+            bool(getattr(config, "MT_SMART_ROUTE_SIMPLE", False))
+            and not gloss_hits
+            and _is_simple_short_utterance(text, src)
+        ):
+            translated, raw, from_tm = self._translate_ct2_or_tf(text, src, tgt)
+            ms = (time.perf_counter() - t0) * 1000
+            if record_memory:
+                self._record_memory(
+                    channel=channel, src_lang=src, tgt_lang=tgt, src=text, tgt=translated
+                )
+            return TranslateResult(
+                src, tgt, translated, ms, from_tm=from_tm, mt_raw=raw, engine="ct2"
+            )
 
         draft_text: str | None = None
         draft_raw: str | None = None
