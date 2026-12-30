@@ -694,6 +694,7 @@ def retranscribe_session(
     force_src_lang: str | None = None,
     asr: StreamingAsr | None = None,
     translator: Translator | None = None,
+    summarize: bool = False,
 ) -> RetranscribeResult:
     session = resolve_session_dir(session_dir)
     stereo_wav = session / "duplex_raw.wav"
@@ -730,6 +731,13 @@ def retranscribe_session(
                 live_rows.append(json.loads(line))
         if live_rows:
             report["live_compare"] = compare_live(live_rows, segments)
+    if summarize:
+        from .context_memory import DialogueMemory
+        from .glossary import GlossaryStore
+        from .meeting_copilot import MeetingCopilot
+
+        cp = MeetingCopilot(DialogueMemory(), GlossaryStore())
+        report["copilot_summary"] = cp.generate_post_meeting_summary(segments, session)
     write_outputs(session, segments, report)
     print(
         f"[post] segments={len(segments)} chunks={report['chunks']} "

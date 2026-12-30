@@ -127,6 +127,22 @@ def main(argv: list[str] | None = None) -> int:
         action="store_true",
         help="禁用说话中途的浅灰流式草稿译文",
     )
+    parser.add_argument(
+        "--overlay",
+        action="store_true",
+        help="启动原生桌面置顶透明悬浮字幕窗（隐含开启 --subtitle-serve）",
+    )
+    parser.add_argument(
+        "--summarize",
+        action="store_true",
+        help="配合 --post 使用：自动生成 summary.md 与 glossary_suggestions.json",
+    )
+    parser.add_argument(
+        "--apply-glossary",
+        type=str,
+        default="",
+        help="将指定会话目录的 glossary_suggestions.json 合入术语表（术语飞轮）",
+    )
     args = parser.parse_args(argv)
 
     if args.preset.strip():
@@ -167,6 +183,17 @@ def main(argv: list[str] | None = None) -> int:
             print(f"{idx}\t{ch}ch\t{name}")
         return 0
 
+    # 术语飞轮一键合入
+    if args.apply_glossary.strip():
+        from app import config as _cfg
+        from app.glossary import GlossaryStore
+        from app.meeting_copilot import apply_glossary_suggestions
+
+        gs = GlossaryStore(getattr(_cfg, "GLOSSARY_PATH", None))
+        added = apply_glossary_suggestions(args.apply_glossary.strip(), gs)
+        print(f"[glossary] 已从 {args.apply_glossary.strip()} 合入 {len(added)} 条术语")
+        return 0
+
     # 会后重译：不占实时锁、不启麦
     if args.post.strip():
         from app.retranscribe import retranscribe_session
@@ -174,6 +201,7 @@ def main(argv: list[str] | None = None) -> int:
         retranscribe_session(
             args.post.strip(),
             live_path=args.live.strip() or None,
+            summarize=bool(args.summarize),
         )
         return 0
 
@@ -211,6 +239,8 @@ def main(argv: list[str] | None = None) -> int:
             tgt_lang="en",
         )
 
+    if args.overlay:
+        args.subtitle_serve = True
     if args.subtitle_serve:
         args.subtitle = True
 
@@ -218,12 +248,15 @@ def main(argv: list[str] | None = None) -> int:
     from app.context_memory import DialogueMemory
     from app.event_bus import EventBus
     from app.glossary import GlossaryStore
+    from app.meeting_copilot import MeetingCopilot
 
     event_bus = EventBus()
     memory = DialogueMemory(max_turns=int(getattr(_cfg, "MT_CONTEXT_TURNS", 5)))
     glossary_store = GlossaryStore(getattr(_cfg, "GLOSSARY_PATH", None))
+    copilot = MeetingCopilot(memory, glossary_store)
     subtitle_writer = None
     subtitle_httpd = None
+    pipe = None
     if args.subtitle:
         from app.subtitle import DEFAULT_SUBTITLE_PATH, SubtitleWriter
 
@@ -233,12 +266,23 @@ def main(argv: list[str] | None = None) -> int:
         if args.subtitle_serve:
             from scripts.subtitle_server import serve_in_thread
 
+            def _speak_reply(text: str, lang: str = "en") -> None:
+                if pipe is not None and pipe.tts is not None:
+                    pipe.tts.speak(text, lang, save_wav=False)
+
             subtitle_httpd, _ = serve_in_thread(
                 state_path=subtitle_writer.path,
                 subtitle_writer=subtitle_writer,
                 event_bus=event_bus,
                 glossary_store=glossary_store,
+                copilot=copilot,
+                speak_cb=_speak_reply,
             )
+            if args.overlay:
+                from app.overlay_ui import start_overlay_in_thread
+
+                actual_port = subtitle_httpd.server_address[1]
+                start_overlay_in_thread(f"http://127.0.0.1:{actual_port}")
 
     # vad：固定中→英，只预热 en。
     # ptt/file/dualsim：方向按内容检测——同步预热 en，后台预载 zh，开口前等齐，
@@ -255,7 +299,6 @@ def main(argv: list[str] | None = None) -> int:
         tts_warmup_langs = ("en",)
         tts_preload_bg_langs = ("zh",)
 
-    pipe = None
     try:
         pipe = TranslatePipeline(
             enable_tts=not args.no_tts,
