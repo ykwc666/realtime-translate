@@ -76,15 +76,20 @@ class SessionRecorder:
         self.tgt_lang = tgt_lang
         self.sample_rate = int(sample_rate)
         self.wav_path = self.dir / "mic_raw.wav"
+        self.stereo_wav_path = self.dir / "duplex_raw.wav"
         self.live_path = self.dir / "live.jsonl"
         self.meta_path = self.dir / "meta.json"
         self.started_at = datetime.now().isoformat(timespec="seconds")
         self._t0 = time.perf_counter()
         self._n_samples = 0
+        self._peer_samples = 0
         self._lock = threading.Lock()
         self._write_failed = False
         self._warned = False
         self._sf: sf.SoundFile | None = None
+        self._stereo_sf: sf.SoundFile | None = None
+        self._mic_pending: list[np.ndarray] = []
+        self._peer_pending: list[np.ndarray] = []
         self._live_n = 0
         self._pending_stats: Any | None = None
         self._pending_t_wall: str | None = None
@@ -100,7 +105,45 @@ class SessionRecorder:
             self._write_failed = True
             print(f"[record] 无法打开 {self.wav_path}: {exc}")
             self._sf = None
+        if self.mode == "duplex":
+            try:
+                self._stereo_sf = sf.SoundFile(
+                    str(self.stereo_wav_path),
+                    mode="w",
+                    samplerate=self.sample_rate,
+                    channels=2,
+                    subtype="PCM_16",
+                )
+            except Exception as exc:  # noqa: BLE001
+                print(f"[record] 无法打开 {self.stereo_wav_path}: {exc}")
+                self._stereo_sf = None
         print(f"录音 → {self.dir.resolve()}")
+
+    def _flush_stereo_unlocked(self, *, drain_all: bool = False) -> None:
+        if self._stereo_sf is None:
+            return
+        mic_buf = np.concatenate(self._mic_pending) if self._mic_pending else np.zeros(0, dtype=np.float32)
+        peer_buf = np.concatenate(self._peer_pending) if self._peer_pending else np.zeros(0, dtype=np.float32)
+        if drain_all:
+            n = max(mic_buf.size, peer_buf.size)
+            if n == 0:
+                self._mic_pending.clear()
+                self._peer_pending.clear()
+                return
+            m_pad = np.zeros(n, dtype=np.float32)
+            p_pad = np.zeros(n, dtype=np.float32)
+            m_pad[: mic_buf.size] = mic_buf
+            p_pad[: peer_buf.size] = peer_buf
+            self._stereo_sf.write(np.column_stack((m_pad, p_pad)))
+            self._mic_pending.clear()
+            self._peer_pending.clear()
+            return
+        n = min(mic_buf.size, peer_buf.size)
+        if n <= 0:
+            return
+        self._stereo_sf.write(np.column_stack((mic_buf[:n], peer_buf[:n])))
+        self._mic_pending = [mic_buf[n:]] if mic_buf.size > n else []
+        self._peer_pending = [peer_buf[n:]] if peer_buf.size > n else []
 
     def write_chunk(self, chunk: np.ndarray) -> None:
         """写入原始 float32 块（应在 denoise 之前调用）。"""
@@ -115,11 +158,33 @@ class SessionRecorder:
                     return
                 self._sf.write(arr)
                 self._n_samples += int(arr.size)
+                if self._stereo_sf is not None:
+                    self._mic_pending.append(arr.copy())
+                    self._flush_stereo_unlocked(drain_all=False)
         except Exception as exc:  # noqa: BLE001
             self._write_failed = True
             if not self._warned:
                 self._warned = True
                 print(f"[record] 写入失败，后续跳过录音: {exc}")
+
+    def write_peer_chunk(self, chunk: np.ndarray) -> None:
+        """duplex 模式写入对端（loopback）原始 float32 块到右声道。"""
+        if self._stereo_sf is None or self._write_failed:
+            return
+        arr = np.asarray(chunk, dtype=np.float32).reshape(-1)
+        if arr.size == 0:
+            return
+        try:
+            with self._lock:
+                if self._stereo_sf is None:
+                    return
+                self._peer_samples += int(arr.size)
+                self._peer_pending.append(arr.copy())
+                self._flush_stereo_unlocked(drain_all=False)
+        except Exception as exc:  # noqa: BLE001
+            if not self._warned:
+                self._warned = True
+                print(f"[record] peer 声道写入失败: {exc}")
 
     def attach_engine(self, engine: Any) -> None:
         prev = getattr(engine, "on_utt_final", None)
@@ -175,6 +240,15 @@ class SessionRecorder:
                 except Exception:  # noqa: BLE001
                     pass
                 self._sf = None
+            has_stereo = self._stereo_sf is not None
+            if self._stereo_sf is not None:
+                try:
+                    self._flush_stereo_unlocked(drain_all=True)
+                    self._stereo_sf.flush()
+                    self._stereo_sf.close()
+                except Exception:  # noqa: BLE001
+                    pass
+                self._stereo_sf = None
         meta = {
             "mode": self.mode,
             "src_lang": self.src_lang,
@@ -183,11 +257,14 @@ class SessionRecorder:
             "ended_at": datetime.now().isoformat(timespec="seconds"),
             "duration_sec": round(duration, 3),
             "n_samples": self._n_samples,
+            "peer_samples": self._peer_samples,
             "sample_rate": self.sample_rate,
+            "channels": 2 if has_stereo else 1,
             "denoise": bool(getattr(config, "MIC_DENOISE", False)),
             "git_commit": _git_commit(),
             "live_utts": self._live_n,
             "wav": self.wav_path.name,
+            "stereo_wav": self.stereo_wav_path.name if has_stereo else None,
             "write_failed": self._write_failed,
             "wall_sec": round(time.perf_counter() - self._t0, 3),
             "config": {

@@ -57,6 +57,7 @@ class Segment:
     asr_ms: float
     mt_ms: float
     mt_path: str = "retranscribe"
+    speaker: str = ""  # "" | "我" | "对方"
 
 
 @dataclass
@@ -81,8 +82,8 @@ def resolve_session_dir(spec: str | Path) -> Path:
             p = cand
     if not p.is_dir():
         raise FileNotFoundError(f"会话目录不存在: {p}")
-    if not (p / "mic_raw.wav").exists():
-        raise FileNotFoundError(f"缺少 mic_raw.wav: {p}")
+    if not (p / "mic_raw.wav").exists() and not (p / "duplex_raw.wav").exists():
+        raise FileNotFoundError(f"缺少 mic_raw.wav / duplex_raw.wav: {p}")
     return p
 
 
@@ -481,22 +482,35 @@ def write_outputs(
 ) -> None:
     out_dir.mkdir(parents=True, exist_ok=True)
     _backup_previous_outputs(out_dir)
-    md_lines = [
-        "| t0–t1 | 原文 | 译文 |",
-        "|---|---|---|",
-    ]
-    for seg in segments:
-        md_lines.append(
-            f"| {seg.t0:.1f}–{seg.t1:.1f} | {seg.src} | {seg.tgt} |"
-        )
+    has_speaker = any(bool(seg.speaker) for seg in segments)
+    if has_speaker:
+        md_lines = [
+            "| t0–t1 | 说话人 | 原文 | 译文 |",
+            "|---|---|---|---|",
+        ]
+        for seg in segments:
+            who = f"**[{seg.speaker}]**" if seg.speaker else ""
+            md_lines.append(
+                f"| {seg.t0:.1f}–{seg.t1:.1f} | {who} | {seg.src} | {seg.tgt} |"
+            )
+    else:
+        md_lines = [
+            "| t0–t1 | 原文 | 译文 |",
+            "|---|---|---|",
+        ]
+        for seg in segments:
+            md_lines.append(
+                f"| {seg.t0:.1f}–{seg.t1:.1f} | {seg.src} | {seg.tgt} |"
+            )
     (out_dir / "transcript.md").write_text(
         "\n".join(md_lines) + "\n", encoding="utf-8"
     )
 
     srt_parts: list[str] = []
     for i, seg in enumerate(segments, 1):
+        prefix = f"[{seg.speaker}] " if seg.speaker else ""
         srt_parts.append(
-            f"{i}\n{_fmt_ts(seg.t0)} --> {_fmt_ts(seg.t1)}\n{seg.src}\n{seg.tgt}\n"
+            f"{i}\n{_fmt_ts(seg.t0)} --> {_fmt_ts(seg.t1)}\n{prefix}{seg.src}\n{seg.tgt}\n"
         )
     (out_dir / "transcript.srt").write_text(
         "\n".join(srt_parts) + ("\n" if srt_parts else ""), encoding="utf-8"
@@ -504,23 +518,20 @@ def write_outputs(
 
     with (out_dir / "transcript.jsonl").open("w", encoding="utf-8") as f:
         for seg in segments:
-            f.write(
-                json.dumps(
-                    {
-                        "idx": seg.idx,
-                        "t0": round(seg.t0, 3),
-                        "t1": round(seg.t1, 3),
-                        "src": seg.src,
-                        "tgt": seg.tgt,
-                        "chunk_idx": seg.chunk_idx,
-                        "asr_ms": round(seg.asr_ms, 1),
-                        "mt_ms": round(seg.mt_ms, 1),
-                        "mt_path": seg.mt_path,
-                    },
-                    ensure_ascii=False,
-                )
-                + "\n"
-            )
+            row = {
+                "idx": seg.idx,
+                "t0": round(seg.t0, 3),
+                "t1": round(seg.t1, 3),
+                "src": seg.src,
+                "tgt": seg.tgt,
+                "chunk_idx": seg.chunk_idx,
+                "asr_ms": round(seg.asr_ms, 1),
+                "mt_ms": round(seg.mt_ms, 1),
+                "mt_path": seg.mt_path,
+            }
+            if seg.speaker:
+                row["speaker"] = seg.speaker
+            f.write(json.dumps(row, ensure_ascii=False) + "\n")
 
     (out_dir / "report.json").write_text(
         json.dumps(report, ensure_ascii=False, indent=2), encoding="utf-8"
@@ -615,6 +626,67 @@ def retranscribe_audio(
     return segments, report
 
 
+def _load_stereo_wav(path: Path, target_sr: int = config.SAMPLE_RATE) -> tuple[np.ndarray, np.ndarray, int]:
+    import soundfile as sf
+
+    data, sr = sf.read(str(path), dtype="float32", always_2d=True)
+    ch0 = data[:, 0].astype(np.float32)
+    ch1 = data[:, 1].astype(np.float32) if data.shape[1] >= 2 else np.zeros_like(ch0)
+    if sr != target_sr and ch0.size > 0:
+        dur = ch0.size / float(sr)
+        n = max(1, int(dur * target_sr))
+        xo = np.linspace(0.0, 1.0, num=ch0.size, endpoint=False)
+        xn = np.linspace(0.0, 1.0, num=n, endpoint=False)
+        ch0 = np.interp(xn, xo, ch0).astype(np.float32)
+        ch1 = np.interp(xn, xo, ch1).astype(np.float32)
+        sr = target_sr
+    return ch0, ch1, sr
+
+
+def retranscribe_stereo_audio(
+    ch0_me: np.ndarray,
+    ch1_peer: np.ndarray,
+    *,
+    asr: StreamingAsr | None = None,
+    translator: Translator | None = None,
+    sr: int = config.SAMPLE_RATE,
+) -> tuple[list[Segment], dict[str, Any]]:
+    """零成本说话人分离：左声道=[我]（zh），右声道=[对方]（en），按时间合并。"""
+    if asr is None:
+        asr = StreamingAsr()
+    if translator is None:
+        translator = Translator()
+    segs_me, rep_me = retranscribe_audio(
+        ch0_me, asr=asr, translator=translator, force_src_lang="zh", sr=sr
+    )
+    segs_peer, rep_peer = retranscribe_audio(
+        ch1_peer, asr=asr, translator=translator, force_src_lang="en", sr=sr
+    )
+    for s in segs_me:
+        s.speaker = "我"
+    for s in segs_peer:
+        s.speaker = "对方"
+    merged = sorted([*segs_me, *segs_peer], key=lambda s: (s.t0, s.t1))
+    for i, seg in enumerate(merged):
+        seg.idx = i
+    report = {
+        "duration": max(rep_me["duration"], rep_peer["duration"]),
+        "chunks": rep_me["chunks"] + rep_peer["chunks"],
+        "dropped_silence": rep_me["dropped_silence"] + rep_peer["dropped_silence"],
+        "empty_asr_chunks": rep_me["empty_asr_chunks"] + rep_peer["empty_asr_chunks"],
+        "segments": len(merged),
+        "segments_me": len(segs_me),
+        "segments_peer": len(segs_peer),
+        "asr_ms": round(rep_me["asr_ms"] + rep_peer["asr_ms"], 1),
+        "mt_ms": round(rep_me["mt_ms"] + rep_peer["mt_ms"], 1),
+        "wall_ms": round(rep_me["wall_ms"] + rep_peer["wall_ms"], 1),
+        "timestamps": rep_me["timestamps"],
+        "sample_rate": sr,
+        "diarization": "stereo_channel",
+    }
+    return merged, report
+
+
 def retranscribe_session(
     session_dir: str | Path,
     *,
@@ -624,15 +696,22 @@ def retranscribe_session(
     translator: Translator | None = None,
 ) -> RetranscribeResult:
     session = resolve_session_dir(session_dir)
+    stereo_wav = session / "duplex_raw.wav"
     wav = session / "mic_raw.wav"
     print(f"[post] session={session}")
-    audio = load_wav(str(wav), target_sr=config.SAMPLE_RATE)
-    segments, report = retranscribe_audio(
-        audio,
-        asr=asr,
-        translator=translator,
-        force_src_lang=force_src_lang,
-    )
+    if stereo_wav.is_file():
+        ch0, ch1, sr = _load_stereo_wav(stereo_wav, target_sr=config.SAMPLE_RATE)
+        segments, report = retranscribe_stereo_audio(
+            ch0, ch1, asr=asr, translator=translator, sr=sr
+        )
+    else:
+        audio = load_wav(str(wav), target_sr=config.SAMPLE_RATE)
+        segments, report = retranscribe_audio(
+            audio,
+            asr=asr,
+            translator=translator,
+            force_src_lang=force_src_lang,
+        )
     # live_compare：仅同一 session 的 live.jsonl；非 vad/duplex 或空文件 → null
     # 绝不回退去读 data/harvest/
     report["live_compare"] = None

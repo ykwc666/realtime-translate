@@ -92,6 +92,7 @@ class TtsPlayer:
         self._stop = threading.Event()
         self._gen = 0  # stop/invalidate 时递增以丢弃过期 PCM
         self.output_device = self._resolve_device(output_device)
+        self.on_playback_pcm = None  # optional (pcm_float32, sample_rate) -> None for AEC
         self.last_play_timing: PlayTiming | None = None
         # 持久 OutputStream 状态（仅 TTS_PERSISTENT_OUTPUT）
         self._persist_stream: sd.OutputStream | None = None
@@ -360,8 +361,15 @@ class TtsPlayer:
             end = min(pos + frames, audio.size)
             n = end - pos
             if n > 0:
-                outdata[:n, 0] = audio[pos:end]
-                if not wrote_nonzero and np.any(audio[pos:end]):
+                slice_pcm = audio[pos:end]
+                outdata[:n, 0] = slice_pcm
+                cb_ref = self.on_playback_pcm
+                if callable(cb_ref):
+                    try:
+                        cb_ref(slice_pcm.copy(), sample_rate)
+                    except Exception:  # noqa: BLE001
+                        pass
+                if not wrote_nonzero and np.any(slice_pcm):
                     wrote_nonzero = True
                     first_cb_t = time.perf_counter()
                 last_write_t = time.perf_counter()
@@ -482,6 +490,12 @@ class TtsPlayer:
                 take = min(need, int(self._persist_leftover.size))
                 chunk = self._persist_leftover[:take]
                 outdata[out_pos : out_pos + take, 0] = chunk
+                cb_ref = self.on_playback_pcm
+                if callable(cb_ref):
+                    try:
+                        cb_ref(chunk.copy(), int(self._persist_sr or 22050))
+                    except Exception:  # noqa: BLE001
+                        pass
                 if not self._persist_wrote_nonzero and np.any(chunk):
                     self._persist_wrote_nonzero = True
                     t_cb = time.perf_counter()
@@ -820,6 +834,12 @@ class TtsPlayer:
                 take = min(need, int(leftover.size))
                 chunk = leftover[:take]
                 outdata[out_pos : out_pos + take, 0] = chunk
+                cb_ref = self.on_playback_pcm
+                if callable(cb_ref):
+                    try:
+                        cb_ref(chunk.copy(), sample_rate)
+                    except Exception:  # noqa: BLE001
+                        pass
                 if not wrote_nonzero and np.any(chunk):
                     wrote_nonzero = True
                     first_cb_t = time.perf_counter()

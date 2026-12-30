@@ -1,11 +1,15 @@
-"""双语字幕状态契约 + 原子写盘（旁路；不得拖慢 feed_chunk）。
+"""双语双通道字幕状态契约 + 内存快照 SSE 推送 + 异步无 fsync 原子写盘。
 
-契约（data/live/subtitle.json，整文件替换）：
+旧契约完全保留（向后兼容 data/live/subtitle.json）：
   ts           epoch 秒
   state        idle | speaking | final
-  partial_zh   当前 partial 中文（无则 ""）
-  last         {zh, en, t} 最近定稿（无则 null）
-  history      [{zh, en, t}, ...] 最近若干条，新的在前
+  partial_zh   当前 partial（兼容字段）
+  last         {zh, en, t, channel, src, tgt, src_lang, tgt_lang}
+  history      [{...}, ...] 最近若干条，新的在前
+
+新增双通道字段：
+  partials     {"me": {"text", "src_lang", "draft_tgt"}, "peer": {...}}
+  ready        {component: status} 渐进启动就绪状态
 """
 from __future__ import annotations
 
@@ -19,12 +23,28 @@ from pathlib import Path
 from typing import Any
 
 from . import config
+from .event_bus import DraftMtEvent, EventBus, FinalEvent, PartialEvent, ReadyStatusEvent
 
 DEFAULT_SUBTITLE_PATH = Path(config.ROOT) / "data" / "live" / "subtitle.json"
 # 含 last 共 6 条：页面跳过 last.t 后历史最多仍显示 5 条
 _HISTORY_MAX = 6
+_HISTORY_DISK_MAX = 30
 _IDLE_GAP_SEC = 3.0
-_QUEUE_MAX = 8
+_QUEUE_MAX = 16
+
+
+def _normalize_bilingual(
+    src: str,
+    tgt: str,
+    src_lang: str | None = None,
+    tgt_lang: str | None = None,
+) -> tuple[str, str, str, str]:
+    """确保 zh 字段始终放中文，en 字段始终放英文（修复 duplex peer 颠倒 bug）。"""
+    s_lang = (src_lang or "zh").strip().lower()
+    t_lang = (tgt_lang or ("en" if s_lang == "zh" else "zh")).strip().lower()
+    if s_lang == "en" and t_lang == "zh":
+        return tgt, src, s_lang, t_lang
+    return src, tgt, s_lang, t_lang
 
 
 @dataclass
@@ -34,6 +54,8 @@ class SubtitleState:
     partial_zh: str = ""
     last: dict[str, Any] | None = None
     history: list[dict[str, Any]] = field(default_factory=list)
+    partials: dict[str, dict[str, str]] = field(default_factory=dict)
+    ready: dict[str, str] = field(default_factory=dict)
 
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)
@@ -57,7 +79,6 @@ def render(state: dict[str, Any] | None) -> dict[str, Any]:
     elif kind == "final" and isinstance(last, dict):
         cur_zh = str(last.get("zh") or "")
         cur_en = str(last.get("en") or "")
-    # idle → 当前行空
 
     last_t = last.get("t") if isinstance(last, dict) else None
     skip_t = last_t if kind == "final" else None
@@ -68,28 +89,66 @@ def render(state: dict[str, Any] | None) -> dict[str, Any]:
         if skip_t is not None and h.get("t") == skip_t:
             continue
         hist_rows.append(h)
-    # 展示顺序旧→新（贴底当前行之上是最新历史）；契约 history 仍新在前
     hist_rows = list(reversed(hist_rows))[-(_HISTORY_MAX - 1) :]
 
     return {"curZh": cur_zh, "curEn": cur_en, "histRows": hist_rows}
 
 
 class SubtitleWriter:
-    """队列 + daemon 写线程；热路径仅 put_nowait。"""
+    """队列 + daemon 线程；内存快照立即可供 SSE 推送，异步写盘无 fsync 阻塞。"""
 
-    def __init__(self, path: Path | str | None = None) -> None:
+    def __init__(
+        self,
+        path: Path | str | None = None,
+        *,
+        write_disk: bool = True,
+        fsync: bool = False,
+        event_bus: EventBus | None = None,
+    ) -> None:
         self.path = Path(path) if path is not None else DEFAULT_SUBTITLE_PATH
-        self.path.parent.mkdir(parents=True, exist_ok=True)
+        self.write_disk = bool(write_disk)
+        self.fsync = bool(fsync)
+        if self.write_disk:
+            self.path.parent.mkdir(parents=True, exist_ok=True)
         self._q: queue.Queue[tuple | None] = queue.Queue(maxsize=_QUEUE_MAX)
         self._last: dict[str, Any] | None = None
         self._history: list[dict[str, Any]] = []
+        self._partials: dict[str, dict[str, str]] = {}
+        self._ready: dict[str, str] = {}
         self._t_seq = 0  # 保证 final.t 唯一（页面按 t 跳过 last）
+        self._snap_lock = threading.Lock()
+        self._snap_cond = threading.Condition(self._snap_lock)
+        self._snap_version = 0
+        self._snap_json = json.dumps(
+            SubtitleState(ts=time.time(), state="idle").to_dict(),
+            ensure_ascii=False,
+            separators=(",", ":"),
+        )
+        self._unsub_bus = None
         self._thread = threading.Thread(
             target=self._run, name="subtitle-writer", daemon=True
         )
         self._thread.start()
+        if event_bus is not None:
+            self.attach_bus(event_bus)
         self.idle()
-        print(f"[subtitle] 写盘 → {self.path.resolve()}")
+        if self.write_disk:
+            print(f"[subtitle] 写盘 → {self.path.resolve()}")
+
+    def attach_bus(self, bus: EventBus) -> None:
+        if self._unsub_bus is not None:
+            self._unsub_bus()
+        self._ready.update(bus.snapshot_ready())
+
+        def _on_event(ev: Any) -> None:
+            if isinstance(ev, ReadyStatusEvent):
+                self.set_ready(ev.component, ev.status)
+            elif isinstance(ev, DraftMtEvent):
+                self.set_draft(ev.channel, ev.src, ev.draft_tgt, ev.src_lang)
+
+        self._unsub_bus = bus.subscribe(
+            _on_event, event_types=(ReadyStatusEvent, DraftMtEvent)
+        )
 
     def _offer(self, item: tuple | None) -> None:
         """有界队列：满则丢最旧再塞。"""
@@ -104,32 +163,110 @@ class SubtitleWriter:
                     return
 
     def speaking(self, partial_zh: str) -> None:
-        self._offer(("speaking", str(partial_zh or ""), time.time()))
+        self.speaking_channel("me", partial_zh, src_lang="zh")
+
+    def speaking_channel(
+        self,
+        channel: str,
+        text: str,
+        src_lang: str = "zh",
+        draft_tgt: str = "",
+    ) -> None:
+        ch = "peer" if channel == "peer" else "me"
+        self._offer(("speaking_ch", ch, str(text or ""), src_lang, str(draft_tgt or ""), time.time()))
+
+    def set_draft(
+        self,
+        channel: str,
+        src: str,
+        draft_tgt: str,
+        src_lang: str = "zh",
+    ) -> None:
+        ch = "peer" if channel == "peer" else "me"
+        self._offer(("draft_ch", ch, str(src or ""), str(draft_tgt or ""), src_lang, time.time()))
 
     def final(self, zh: str, en: str) -> None:
-        self._offer(("final", str(zh or ""), str(en or ""), time.time()))
+        self.final_channel("me", zh, en, src_lang="zh", tgt_lang="en")
+
+    def final_channel(
+        self,
+        channel: str,
+        src: str,
+        tgt: str,
+        src_lang: str = "zh",
+        tgt_lang: str = "en",
+    ) -> None:
+        ch = "peer" if channel == "peer" else "me"
+        self._offer(
+            ("final_ch", ch, str(src or ""), str(tgt or ""), src_lang, tgt_lang, time.time())
+        )
+
+    def set_ready(self, component: str, status: str) -> None:
+        self._offer(("ready", str(component), str(status), time.time()))
 
     def idle(self) -> None:
         self._offer(("idle", time.time()))
 
+    def get_snapshot_json(self) -> str:
+        with self._snap_lock:
+            return self._snap_json
+
+    def get_snapshot_version(self) -> int:
+        with self._snap_lock:
+            return self._snap_version
+
+    def wait_for_update(self, last_version: int, timeout: float = 15.0) -> tuple[int, str]:
+        """阻塞等待新快照（供 SSE 长连接即时推送）。"""
+        with self._snap_cond:
+            if self._snap_version == last_version:
+                self._snap_cond.wait(timeout=timeout)
+            return self._snap_version, self._snap_json
+
     def close(self) -> None:
-        # 先 idle 落盘，再毒丸结束写线程
+        if self._unsub_bus is not None:
+            try:
+                self._unsub_bus()
+            except Exception:  # noqa: BLE001
+                pass
+            self._unsub_bus = None
         self.idle()
         self._offer(None)
         self._thread.join(timeout=5.0)
 
+    def _publish_state(self, st: SubtitleState) -> None:
+        raw = json.dumps(st.to_dict(), ensure_ascii=False, separators=(",", ":"))
+        with self._snap_cond:
+            self._snap_json = raw
+            self._snap_version += 1
+            self._snap_cond.notify_all()
+        if self.write_disk:
+            self._atomic_write(raw)
+
+    def _active_partial_text(self) -> str:
+        me = self._partials.get("me")
+        if me and me.get("text"):
+            return me["text"]
+        peer = self._partials.get("peer")
+        if peer and peer.get("text"):
+            return peer["text"]
+        return ""
+
     def _emit_idle(self, ts: float) -> None:
+        self._partials.clear()
         st = SubtitleState(
             ts=ts,
             state="idle",
             partial_zh="",
             last=self._last,
             history=list(self._history),
+            partials={},
+            ready=dict(self._ready),
         )
-        self._atomic_write(st.to_dict())
+        self._publish_state(st)
 
     def _run(self) -> None:
         idle_deadline: float | None = None
+        cur_state = "idle"
         while True:
             timeout: float | None = None
             if idle_deadline is not None:
@@ -140,7 +277,7 @@ class SubtitleWriter:
                 else:
                     item = self._q.get(timeout=timeout)
             except queue.Empty:
-                # 定稿后静置到期 → idle（句子留在 history）
+                cur_state = "idle"
                 self._emit_idle(time.time())
                 idle_deadline = None
                 continue
@@ -151,50 +288,112 @@ class SubtitleWriter:
             kind = item[0]
             if kind == "idle":
                 idle_deadline = None
+                cur_state = "idle"
                 self._emit_idle(float(item[1]))
-            elif kind == "speaking":
-                idle_deadline = None
+            elif kind == "ready":
+                _comp, _st, ts = item[1], item[2], float(item[3])
+                self._ready[_comp] = _st
                 st = SubtitleState(
-                    ts=float(item[2]),
-                    state="speaking",
-                    partial_zh=item[1],
+                    ts=ts,
+                    state=cur_state,
+                    partial_zh=self._active_partial_text() if cur_state == "speaking" else "",
                     last=self._last,
                     history=list(self._history),
+                    partials={k: dict(v) for k, v in self._partials.items()},
+                    ready=dict(self._ready),
                 )
-                self._atomic_write(st.to_dict())
-            elif kind == "final":
-                _zh, _en, ts = item[1], item[2], float(item[3])
-                # Windows time.time() 分辨率粗：连续 final 可能同戳 → 按 t 去重会误伤
+                self._publish_state(st)
+            elif kind == "speaking_ch":
+                ch, text, src_lang, draft_tgt, ts = item[1], item[2], item[3], item[4], float(item[5])
+                idle_deadline = None
+                cur_state = "speaking"
+                prev = self._partials.get(ch) or {}
+                kept_draft = draft_tgt if draft_tgt else (prev.get("draft_tgt") or "")
+                self._partials[ch] = {
+                    "text": text,
+                    "src_lang": src_lang,
+                    "draft_tgt": kept_draft,
+                }
+                st = SubtitleState(
+                    ts=ts,
+                    state="speaking",
+                    partial_zh=self._active_partial_text(),
+                    last=self._last,
+                    history=list(self._history),
+                    partials={k: dict(v) for k, v in self._partials.items()},
+                    ready=dict(self._ready),
+                )
+                self._publish_state(st)
+            elif kind == "draft_ch":
+                ch, src, draft_tgt, src_lang, ts = item[1], item[2], item[3], item[4], float(item[5])
+                cur = self._partials.get(ch) or {"text": src, "src_lang": src_lang, "draft_tgt": ""}
+                if not cur.get("text"):
+                    cur["text"] = src
+                cur["draft_tgt"] = draft_tgt
+                cur["src_lang"] = src_lang
+                self._partials[ch] = cur
+                cur_state = "speaking"
+                st = SubtitleState(
+                    ts=ts,
+                    state="speaking",
+                    partial_zh=self._active_partial_text(),
+                    last=self._last,
+                    history=list(self._history),
+                    partials={k: dict(v) for k, v in self._partials.items()},
+                    ready=dict(self._ready),
+                )
+                self._publish_state(st)
+            elif kind == "final_ch":
+                ch, src, tgt, src_lang, tgt_lang, ts = (
+                    item[1],
+                    item[2],
+                    item[3],
+                    item[4],
+                    item[5],
+                    float(item[6]),
+                )
                 self._t_seq += 1
                 ts = ts + self._t_seq * 1e-6
-                entry = {"zh": _zh, "en": _en, "t": ts}
+                zh, en, s_lang, t_lang = _normalize_bilingual(src, tgt, src_lang, tgt_lang)
+                entry = {
+                    "zh": zh,
+                    "en": en,
+                    "t": ts,
+                    "channel": ch,
+                    "src": src,
+                    "tgt": tgt,
+                    "src_lang": s_lang,
+                    "tgt_lang": t_lang,
+                }
+                self._partials.pop(ch, None)
                 self._last = entry
-                # 不去重短句/噪声句：一律进 history（含 The。→缩）
-                self._history = [entry, *self._history][:_HISTORY_MAX]
+                self._history = [entry, *self._history][:_HISTORY_DISK_MAX]
+                cur_state = "final"
                 st = SubtitleState(
                     ts=ts,
                     state="final",
                     partial_zh="",
                     last=self._last,
-                    history=list(self._history),
+                    history=list(self._history[:_HISTORY_MAX]),
+                    partials={k: dict(v) for k, v in self._partials.items()},
+                    ready=dict(self._ready),
                 )
-                self._atomic_write(st.to_dict())
+                self._publish_state(st)
                 idle_deadline = time.time() + _IDLE_GAP_SEC
             else:
                 continue
 
-    def _atomic_write(self, payload: dict[str, Any]) -> None:
-        raw = json.dumps(payload, ensure_ascii=False, separators=(",", ":"))
+    def _atomic_write(self, raw: str) -> None:
         tmp = self.path.with_suffix(self.path.suffix + ".tmp")
         try:
             with tmp.open("w", encoding="utf-8") as f:
                 f.write(raw)
                 f.flush()
-                os.fsync(f.fileno())
+                if self.fsync:
+                    os.fsync(f.fileno())
             try:
                 os.replace(tmp, self.path)
             except PermissionError:
-                # Windows 偶发文件锁：sleep 一次再试，仍失败再报
                 time.sleep(0.02)
                 os.replace(tmp, self.path)
         except OSError as exc:

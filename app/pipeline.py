@@ -387,6 +387,18 @@ class TranslatePipeline:
 
         mic = MicStream()
         denoise = MicDenoiser()
+        aec = None
+        if bool(getattr(config, "MIC_AEC_ENABLED", False)):
+            from .aec import SoftwareAec
+
+            aec = SoftwareAec(
+                sample_rate=config.SAMPLE_RATE,
+                filter_len=int(getattr(config, "MIC_AEC_FILTER_LEN", 512)),
+                mu=float(getattr(config, "MIC_AEC_MU", 0.35)),
+            )
+            if self.tts is not None:
+                self.tts.on_playback_pcm = aec.feed_reference
+            self._emit_ready("aec", "ready")
         engine = DualTrackEngine(
             self.asr,
             self.translator,
@@ -402,6 +414,8 @@ class TranslatePipeline:
                 # 会后录音：降噪前原麦块
                 if self.session_recorder is not None:
                     self.session_recorder.write_chunk(chunk)
+                if aec is not None:
+                    chunk = aec.process_mic(chunk)
                 chunk = denoise.process(chunk)
                 if chunk.size == 0:
                     continue
@@ -415,6 +429,8 @@ class TranslatePipeline:
         except KeyboardInterrupt:
             print("\n退出")
         finally:
+            if self.tts is not None and aec is not None:
+                self.tts.on_playback_pcm = None
             mic.stop()
 
     def run_loopback(self) -> None:
@@ -466,6 +482,18 @@ class TranslatePipeline:
         lb = LoopbackStream()
         asr_lb = StreamingAsr()
         denoise = MicDenoiser()
+        aec = None
+        if bool(getattr(config, "MIC_AEC_ENABLED", False)):
+            from .aec import SoftwareAec
+
+            aec = SoftwareAec(
+                sample_rate=config.SAMPLE_RATE,
+                filter_len=int(getattr(config, "MIC_AEC_FILTER_LEN", 512)),
+                mu=float(getattr(config, "MIC_AEC_MU", 0.35)),
+            )
+            if self.tts is not None:
+                self.tts.on_playback_pcm = aec.feed_reference
+            self._emit_ready("aec", "ready")
         eng_mic = DualTrackEngine(
             self.asr,
             self.translator,
@@ -498,6 +526,8 @@ class TranslatePipeline:
                         break
                     if self.session_recorder is not None:
                         self.session_recorder.write_chunk(chunk)
+                    if aec is not None:
+                        chunk = aec.process_mic(chunk)
                     chunk = denoise.process(chunk)
                     if chunk.size == 0:
                         continue
@@ -516,6 +546,12 @@ class TranslatePipeline:
                 for chunk in lb.chunks():
                     if stop.is_set():
                         break
+                    if self.session_recorder is not None and hasattr(
+                        self.session_recorder, "write_peer_chunk"
+                    ):
+                        self.session_recorder.write_peer_chunk(chunk)
+                    if aec is not None:
+                        aec.feed_reference(chunk, config.SAMPLE_RATE)
                     finished = eng_lb.feed_chunk(
                         chunk,
                         mute_cb=_mute_both if config.LOOPBACK_MUTE_ON_TTS else None,

@@ -33,6 +33,10 @@ ASR_PUNCT_DISPLAY = True
 GTCRN_MODEL = MODELS_DIR / "gtcrn_simple.onnx"
 MIC_DENOISE = False
 MIC_DENOISE_THREADS = 1
+# 软件回声消除（NLMS）；开启后外放 TTS/对端声音无需强制静音丢字
+MIC_AEC_ENABLED = False
+MIC_AEC_FILTER_LEN = 512
+MIC_AEC_MU = 0.35
 # Online Paraformer 句尾右上下文（finalize 喂零 pad）。官方示例 ~1.0s；
 # paced A/B：0.5 文本与 1.0 一致，pause asr_wait/mt_ready 更好；0.25 不稳 → 默认 0.5
 # 见 docs/TAIL_PAD_AB.md

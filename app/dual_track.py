@@ -824,8 +824,18 @@ class DualTrackEngine:
                     f"[partial {partial.ms:.0f}ms #{seq} samples={partial.audio_samples}] {text}"
                 )
                 sw = self.subtitle_writer
+                ch = getattr(self, "channel", "peer" if self.label == "loopback" else "me")
+                src_lang_p = self.force_src_lang if self.force_src_lang in ("zh", "en") else detect_lang(text)
                 if sw is not None:
-                    sw.speaking(text)
+                    if hasattr(sw, "speaking_channel"):
+                        sw.speaking_channel(ch, text, src_lang=src_lang_p)
+                    else:
+                        sw.speaking(text)
+                bus = getattr(self, "event_bus", None)
+                if bus is not None:
+                    from .event_bus import PartialEvent
+
+                    bus.publish(PartialEvent(channel=ch, text=text, src_lang=src_lang_p))
                 if has_repeated_span(text):
                     self._loop_hits = int(getattr(self, "_loop_hits", 0) or 0) + 1
                 else:
@@ -1168,8 +1178,38 @@ class DualTrackEngine:
         self.stats.source = display_src
         self.stats.translated = " ".join(self.translated_bits).strip()
         sw = self.subtitle_writer
+        ch = getattr(self, "channel", "peer" if self.label == "loopback" else "me")
+        src_lang_f = (
+            self.force_src_lang
+            if self.force_src_lang in ("zh", "en")
+            else detect_lang(self.stats.source)
+        )
+        tgt_lang_f = "en" if src_lang_f == "zh" else "zh"
         if sw is not None:
-            sw.final(self.stats.source, self.stats.translated)
+            if hasattr(sw, "final_channel"):
+                sw.final_channel(
+                    ch,
+                    self.stats.source,
+                    self.stats.translated,
+                    src_lang=src_lang_f,
+                    tgt_lang=tgt_lang_f,
+                )
+            else:
+                sw.final(self.stats.source, self.stats.translated)
+        bus = getattr(self, "event_bus", None)
+        if bus is not None:
+            from .event_bus import FinalEvent
+
+            bus.publish(
+                FinalEvent(
+                    channel=ch,
+                    src=self.stats.source,
+                    tgt=self.stats.translated,
+                    src_lang=src_lang_f,
+                    tgt_lang=tgt_lang_f,
+                    utt_id=self._utt_id,
+                )
+            )
         if self.utt_t0:
             self.stats.utt_wall_ms = (time.perf_counter() - self.utt_t0) * 1000
         ft = " forced_trunc" if self._forced_truncation else ""

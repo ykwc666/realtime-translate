@@ -184,11 +184,15 @@ def main(argv: list[str] | None = None) -> int:
 
         sp = args.subtitle_path.strip()
         sub_path = sp if sp else str(DEFAULT_SUBTITLE_PATH)
-        subtitle_writer = SubtitleWriter(sub_path)
+        subtitle_writer = SubtitleWriter(sub_path, event_bus=event_bus)
         if args.subtitle_serve:
             from scripts.subtitle_server import serve_in_thread
 
-            subtitle_httpd, _ = serve_in_thread(state_path=subtitle_writer.path)
+            subtitle_httpd, _ = serve_in_thread(
+                state_path=subtitle_writer.path,
+                subtitle_writer=subtitle_writer,
+                event_bus=event_bus,
+            )
 
     # vad：固定中→英，只预热 en。
     # ptt/file/dualsim：方向按内容检测——同步预热 en，后台预载 zh，开口前等齐，
