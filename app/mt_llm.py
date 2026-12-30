@@ -101,6 +101,11 @@ _STATIC_INTERPRETER_SYSTEM_PROMPT = (
 )
 
 
+def is_hy_mt_model(model_name: str) -> bool:
+    low = (model_name or "").lower()
+    return "hy-mt" in low or "hunyuan-mt" in low
+
+
 def build_translation_messages(
     text: str,
     src_lang: str,
@@ -108,7 +113,27 @@ def build_translation_messages(
     *,
     context_turns: list[Turn] | None = None,
     glossary_entries: list[dict[str, str]] | None = None,
+    model_name: str = "",
 ) -> list[dict[str, str]]:
+    if is_hy_mt_model(model_name):
+        # 腾讯 HY-MT1.5 官方无 system_prompt 模板（术语干预 + 上下文翻译）
+        tgt_zh = "英语" if tgt_lang == "en" else "中文"
+        parts: list[str] = []
+        if glossary_entries:
+            g_lines = [f"{e['src']} 翻译成 {e['tgt']}" for e in glossary_entries]
+            parts.append("参考下面的翻译：\n" + "\n".join(g_lines))
+        if context_turns:
+            c_lines = [f"{t.src} -> {t.tgt}" for t in context_turns]
+            parts.append("\n".join(c_lines))
+            parts.append(
+                f"参考上面的信息，把下面的文本翻译成{tgt_zh}，注意不需要翻译上文，也不要额外解释：\n{text}"
+            )
+        else:
+            parts.append(
+                f"将以下文本翻译为{tgt_zh}，注意只需要输出翻译后的结果，不要额外解释：\n\n{text}"
+            )
+        return [{"role": "user", "content": "\n\n".join(parts)}]
+
     tgt_name = "English" if tgt_lang == "en" else "Chinese"
     user_parts: list[str] = []
     if glossary_entries:
@@ -245,6 +270,7 @@ class LlmTranslator:
             tgt_lang,
             context_turns=context_turns,
             glossary_entries=glossary_entries,
+            model_name=self.cfg.model,
         )
         raw = self.chat_text(
             messages,
@@ -346,6 +372,7 @@ class LocalLlamaTranslator:
 
             t0 = time.perf_counter()
             port = _pick_free_port()
+            is_qwen3 = "qwen3" in self.model_path.name.lower()
             cmd = [
                 str(self.server_exe),
                 "-m",
@@ -360,11 +387,9 @@ class LocalLlamaTranslator:
                 str(self.n_ctx),
                 "--cache-reuse",
                 "256",
-                "--reasoning",
-                "off",
-                "--reasoning-budget",
-                "0",
             ]
+            if is_qwen3:
+                cmd.extend(["--reasoning", "off", "--reasoning-budget", "0"])
             kwargs: dict[str, Any] = {
                 "stdout": subprocess.DEVNULL,
                 "stderr": subprocess.DEVNULL,
@@ -407,7 +432,7 @@ class LocalLlamaTranslator:
                         model=self.model_path.name,
                         timeout_sec=local_timeout,
                         temperature=self.temperature,
-                        disable_thinking=True,
+                        disable_thinking=is_qwen3,
                     )
                 )
                 self._load_error = None

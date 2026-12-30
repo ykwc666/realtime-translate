@@ -1,0 +1,232 @@
+{
+  "model": "HY-MT1.5-1.8B-Q4_K_M.gguf",
+  "runtime": "llama-server.exe b13810 (win-cpu-x64, no-think, kv-prefix)",
+  "llm_load_sec": 2.2,
+  "latency": {
+    "ct2_p50_ms": 116.6,
+    "ct2_p90_ms": 185.1,
+    "ct2_mean_ms": 146.3,
+    "llm_p50_ms": 965.1,
+    "llm_p90_ms": 2345.9,
+    "llm_mean_ms": 1646.7,
+    "copilot_summary_ms": 13527.2,
+    "copilot_replies_ms": 8518.4
+  },
+  "suite1_context_glossary": [
+    {
+      "channel": "peer",
+      "src_lang": "en",
+      "src": "We are worried about the P95 latency on the gateway.",
+      "ct2": "我们担心网关上的P95悬浮",
+      "ct2_ms": 126.1,
+      "llm": "我们对于网关上的P95延迟问题感到担忧。",
+      "llm_ms": 844.3,
+      "llm_fallback": false
+    },
+    {
+      "channel": "me",
+      "src_lang": "zh",
+      "src": "它现在大概三百毫秒左右，我们正在优化。",
+      "ct2": "It's about 300 milliseconds now, and we're optimizing.",
+      "ct2_ms": 118.7,
+      "llm": "It’s currently around 300 milliseconds. We are working on optimizing this issue.",
+      "llm_ms": 1461.2,
+      "llm_fallback": false
+    },
+    {
+      "channel": "me",
+      "src_lang": "zh",
+      "src": "你刚才说那个整个带太慢了，我们得看尾延迟和 QPS。",
+      "ct2": "You said that whole big one of yours was too slow, we had to look at end delay and PS.",
+      "ct2_ms": 185.1,
+      "llm": "You just said that the entire process is too slow. We need to consider both the tail latency and the QPS.",
+      "llm_ms": 2305.8,
+      "llm_fallback": false
+    },
+    {
+      "channel": "peer",
+      "src_lang": "en",
+      "src": "Wait, did the rollout slip to Friday?",
+      "ct2": "等等 周五的展出单呢?",
+      "ct2_ms": 85.6,
+      "llm": "等等，这次的推广活动推迟到了周五了吗？",
+      "llm_ms": 1855.3,
+      "llm_fallback": false
+    },
+    {
+      "channel": "me",
+      "src_lang": "zh",
+      "src": "对，先别上生产，等网关压测完再说。",
+      "ct2": "Yes, before production, until the gateway is finished.",
+      "ct2_ms": 79.5,
+      "llm": "Yes, don’t go live it yet. Let’s wait until the API gateway load testing is completed.",
+      "llm_ms": 3189.6,
+      "llm_fallback": false
+    },
+    {
+      "channel": "peer",
+      "src_lang": "en",
+      "src": "Let's circle back after standup and share the notes.",
+      "ct2": "让我们在起立后回转 分享笔记",
+      "ct2_ms": 94.3,
+      "llm": "让我们在团队会议结束后再回头讨论一下这些笔记吧。",
+      "llm_ms": 1652.6,
+      "llm_fallback": false
+    }
+  ],
+  "suite2_mslt": [
+    {
+      "dir": "zh-en",
+      "src": "对啊，所以这个就有一点麻烦嘛。就是，先是这个话题是不能改的对吧！我再去跟他说一下。就是他聊也能聊，就到时候怕聊的时间不够。这样子，因为他自己本身可能这一块他没怎么做。就是金融这一方面投资，他自己不做。",
+      "ref": "That's right, so this is a bit inconvenient. Right, this topic cannot be changed first! Let me talk to him again. He can chat if is he is to chat, just by then there may not be enough time to chat. In this way, because he himself perhaps didn't do much in this area. It is financial investment, which he himself does not do.",
+      "ct2": "Yeah, so there's a bit of trouble about this. It's just that the topic cannot be changed first, right? I will go and talk to him again. He can talk too, and he won't have enough time to talk about it. That's because he himself probably didn't do what he did with this piece.",
+      "ct2_ms": 699.0,
+      "llm": "Yes, there is indeed some trouble with this. Well, this topic cannot be changed, right? I’ll go talk to him about it again. It’s okay if he talks about it, but I’m worried that the time available for discussion might not be enough. After all, he probably hasn’t done much in this area himself. In terms of financial investments, he doesn’t handle those tasks himself.",
+      "llm_ms": 6767.6,
+      "llm_fallback": false
+    },
+    {
+      "dir": "zh-en",
+      "src": "还有 QQ。这些东西是在智能手机的普及率很高的。",
+      "ref": "Still QQ. These things have a very high penetration rate amongst smartphones.",
+      "ct2": "And . These things are very popular with smartphones.",
+      "ct2_ms": 140.8,
+      "llm": "And then there’s QQ. These things are very popular among smartphones.",
+      "llm_ms": 906.5,
+      "llm_fallback": false
+    },
+    {
+      "dir": "zh-en",
+      "src": "老外也是这么认同的。",
+      "ref": "The foreigners also agree.",
+      "ct2": "The same goes for the foreigners.",
+      "ct2_ms": 49.3,
+      "llm": "The foreigners also agree with this.",
+      "llm_ms": 497.5,
+      "llm_fallback": false
+    },
+    {
+      "dir": "zh-en",
+      "src": "教育方面是吗？那你会选择教育的哪方面呢？就是像我刚才说的，我会选择去投资慈善学校一类的。你呢？",
+      "ref": "In terms of education? Which aspect of education would you choose, then? Like what I have just said, I will choose to invest in charity schools or things like that. What about you?",
+      "ct2": "In education, then what would you choose about education? As I said earlier, I would choose to invest in charitable schools and so on. And you?",
+      "ct2_ms": 257.2,
+      "llm": "Is it related to education? Then, which aspect of education would you choose to invest in? Like what I just mentioned, I would choose to invest in charitable schools and the like. What about you?",
+      "llm_ms": 2345.9,
+      "llm_fallback": false
+    },
+    {
+      "dir": "zh-en",
+      "src": "我需要点什么来个结束吗？",
+      "ref": "Do I need to order something to end?",
+      "ct2": "Do I need something to finish?",
+      "ct2_ms": 55.3,
+      "llm": "Do I need to do something to end this?",
+      "llm_ms": 744.8,
+      "llm_fallback": false
+    },
+    {
+      "dir": "zh-en",
+      "src": "就这个项目你能多做。",
+      "ref": "You can do more for this project.",
+      "ct2": "You can do more on this project.",
+      "ct2_ms": 67.6,
+      "llm": "For this project, you can do more.",
+      "llm_ms": 568.5,
+      "llm_fallback": false
+    },
+    {
+      "dir": "en-zh",
+      "src": "So I think it's a five star hotel. Stayed there, I think he's still there actually.",
+      "ref": "所以我认为这是一家五星级酒店。住在那里，我想他还在那里。",
+      "ct2": "所以我想这是五星级酒店 呆在那,我觉得他真的还在",
+      "ct2_ms": 141.8,
+      "llm": "我认为那是一家五星级酒店。我曾在那里住过，实际上，他现在还在那里。",
+      "llm_ms": 1438.1,
+      "llm_fallback": false
+    },
+    {
+      "dir": "en-zh",
+      "src": "With such legendary people, sometimes it can be hard to remember all their accomplishments.",
+      "ref": "这样的传奇人物，有时候很难记住他们所有的成就。",
+      "ct2": "和这些传奇人物在一起 有时很难记住他们的成就",
+      "ct2_ms": 128.3,
+      "llm": "面对这样杰出的人物，有时候确实很难记住他们所有的成就。",
+      "llm_ms": 924.0,
+      "llm_fallback": false
+    },
+    {
+      "dir": "en-zh",
+      "src": "It tells me that they're writing but I need to know now.",
+      "ref": "它告诉我，他们正在写作，但我现在需要知道。",
+      "ct2": "它告诉我,他们正在写 但我现在需要知道。",
+      "ct2_ms": 116.6,
+      "llm": "这说明他们正在编写代码，但我现在就需要知道结果了。",
+      "llm_ms": 965.1,
+      "llm_fallback": false
+    },
+    {
+      "dir": "en-zh",
+      "src": "That's pretty good.",
+      "ref": "这很不错。",
+      "ct2": "不错",
+      "ct2_ms": 22.7,
+      "llm": "这相当不错。",
+      "llm_ms": 331.8,
+      "llm_fallback": false
+    },
+    {
+      "dir": "en-zh",
+      "src": "I don't know if I consider her part of my own family though because that's really soon. I've only just started meeting her, we've only been talking for about a month now.",
+      "ref": "我不知道是不是应该把她当作家人来看，这样真的太快了。我只是刚刚开始约她，我们到现在只聊了大约一个月。",
+      "ct2": "我不知道我是否认为她是我家人的一部分, 因为这真的太快了。",
+      "ct2_ms": 168.9,
+      "llm": "不过，我不知道是否可以将她视为我的家人，因为时间实在是太短了。我才刚认识她，我们才聊了大约一个月而已。",
+      "llm_ms": 1987.5,
+      "llm_fallback": false
+    },
+    {
+      "dir": "en-zh",
+      "src": "Linguistics, because it's very interesting, because no one would ever think that",
+      "ref": "语言学，因为它很有趣，因为没有人会想到。",
+      "ct2": "语言学,因为它非常有趣 因为没有人会认为",
+      "ct2_ms": 96.3,
+      "llm": "语言学，因为它非常有趣，因为没人会想到这一点。",
+      "llm_ms": 854.9,
+      "llm_fallback": false
+    }
+  ],
+  "suite3_copilot": {
+    "summary": {
+      "summary": "最近 6 轮对话（我 3 句 / 对方 3 句），核心关注见下方要点。",
+      "key_points": [
+        "[Me] 它现在大概三百毫秒左右，我们正在优化。",
+        "[Me] 你刚才说那个整个带太慢了，我们得看尾延迟和 QPS。",
+        "[Peer] Wait, did the rollout slip to Friday?",
+        "[Me] 对，先别上生产，等网关压测完再说。",
+        "[Peer] Let's circle back after standup and share the notes."
+      ],
+      "open_questions": [
+        "[Peer] Wait, did the rollout slip to Friday?"
+      ],
+      "used_llm": false
+    },
+    "replies": {
+      "replies": [
+        {
+          "style": "concise",
+          "text": "Got it—that makes sense. Let's move forward with that."
+        },
+        {
+          "style": "polite",
+          "text": "Thanks for bringing that up regarding \"Let's circle back after standup and share the no\". Could you share a bit more detail?"
+        },
+        {
+          "style": "technical",
+          "text": "Let's check the metrics and edge cases first, then confirm the rollout timeline."
+        }
+      ],
+      "used_llm": false
+    }
+  }
+}

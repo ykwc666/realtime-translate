@@ -60,6 +60,22 @@ MODELS: dict[str, dict] = {
             ),
         ],
     },
+    "hy-mt1.5-1.8b": {
+        "filename": "HY-MT1.5-1.8B-Q4_K_M.gguf",
+        "min_bytes": 900 * 1024 * 1024,
+        "sources": [
+            (
+                "ModelScope-direct",
+                "https://modelscope.cn/models/Tencent-Hunyuan/HY-MT1.5-1.8B-GGUF/resolve/master/HY-MT1.5-1.8B-Q4_K_M.gguf",
+                False,
+            ),
+            (
+                "HuggingFace-default",
+                "https://huggingface.co/tencent/HY-MT1.5-1.8B-GGUF/resolve/main/HY-MT1.5-1.8B-Q4_K_M.gguf",
+                True,
+            ),
+        ],
+    },
     "qwen2.5-1.5b": {
         "filename": "qwen2.5-1.5b-instruct-q4_k_m.gguf",
         "min_bytes": 900 * 1024 * 1024,
@@ -187,8 +203,8 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument(
         "--model",
         choices=[*MODELS.keys(), "all"],
-        default="qwen3.5-0.8b",
-        help="要下载的模型（默认 qwen3.5-0.8b）",
+        default="hy-mt1.5-1.8b",
+        help="要下载的模型（默认 hy-mt1.5-1.8b）",
     )
     args = ap.parse_args(argv)
     TARGET_DIR.mkdir(parents=True, exist_ok=True)

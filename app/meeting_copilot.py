@@ -16,7 +16,7 @@ from typing import Any
 
 from .context_memory import DialogueMemory, Turn
 from .glossary import GlossaryStore
-from .mt_llm import LlmError, LlmTranslator
+from .mt_llm import LlmError, LlmTranslator, is_hy_mt_model
 
 _STOP_WORDS = frozenset(
     {
@@ -92,6 +92,17 @@ class MeetingCopilot:
         self.glossary = glossary
         self.llm_client = llm_client
 
+    def _can_use_llm_for_copilot(self) -> bool:
+        """HY-MT1.5 为纯翻译专精模型，跳过 JSON 摘要/回复生成，避免白等超时。"""
+        if self.llm_client is None:
+            return False
+        name = str(
+            getattr(self.llm_client, "model_path", None)
+            or getattr(getattr(self.llm_client, "cfg", None), "model", "")
+            or ""
+        )
+        return not is_hy_mt_model(name)
+
     def summarize_recent(self, window_sec: float = 120.0) -> dict[str, Any]:
         turns = self.memory.since(window_sec=window_sec)
         if not turns:
@@ -103,7 +114,7 @@ class MeetingCopilot:
                 "open_questions": [],
                 "used_llm": False,
             }
-        if self.llm_client is not None:
+        if self._can_use_llm_for_copilot():
             messages = [
                 {
                     "role": "system",
@@ -149,7 +160,7 @@ class MeetingCopilot:
         peer_turns = [t for t in turns if t.channel == "peer"]
         last_peer = peer_turns[-1].src if peer_turns else (turns[-1].src if turns else "")
 
-        if self.llm_client is not None and turns:
+        if self._can_use_llm_for_copilot() and turns:
             messages = [
                 {
                     "role": "system",
@@ -216,7 +227,7 @@ class MeetingCopilot:
 
         exec_summary = f"共记录 {len(segments)} 条双语片段。"
         used_llm = False
-        if self.llm_client is not None and lines:
+        if self._can_use_llm_for_copilot() and lines:
             messages = [
                 {
                     "role": "system",

@@ -153,3 +153,23 @@ def test_think_tag_stripped_and_smart_route(monkeypatch) -> None:
     r = tr.translate("好的谢谢", src_lang="zh", record_memory=False)
     assert r.text == "FAST_OK" and r.engine == "ct2" and r.fallback_used is False
 
+
+def test_hy_mt_official_prompt_template() -> None:
+    from app.context_memory import Turn
+    from app.mt_llm import build_translation_messages
+
+    msgs = build_translation_messages(
+        "等网关压测完再说",
+        "zh",
+        "en",
+        context_turns=[Turn(channel="peer", src_lang="en", tgt_lang="zh", src="Ready?", tgt="准备好了吗？")],
+        glossary_entries=[{"src": "网关", "tgt": "API gateway"}, {"src": "压测", "tgt": "load testing"}],
+        model_name="HY-MT1.5-1.8B-Q4_K_M.gguf",
+    )
+    assert len(msgs) == 1 and msgs[0]["role"] == "user"
+    content = msgs[0]["content"]
+    assert "网关 翻译成 API gateway" in content
+    assert "参考上面的信息，把下面的文本翻译成英语" in content
+    assert "等网关压测完再说" in content
+
+

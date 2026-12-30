@@ -61,7 +61,8 @@ MT_LLM_MODEL = "qwen2.5:1.5b"
 MT_LLM_TIMEOUT_SEC = 2.5
 # 本地进程内 GGUF 推理（auto: 优先环境变量 HTTP -> 其次本地 GGUF -> 回退 HTTP）
 MT_LLM_BACKEND = "auto"
-MT_LOCAL_GGUF_PATH = MODELS_DIR / "llm" / "Qwen3.5-0.8B-Q4_K_M.gguf"
+# 默认本地翻译精修模型：腾讯 HY-MT1.5-1.8B（5路实测 P50=965ms 且翻译最准；亦可通过 preset 切换 Qwen3.5-0.8B）
+MT_LOCAL_GGUF_PATH = MODELS_DIR / "llm" / "HY-MT1.5-1.8B-Q4_K_M.gguf"
 MT_LOCAL_LLAMA_SERVER = MODELS_DIR / "llm" / "bin" / "llama-server.exe"
 MT_LLM_THREADS = 6
 MT_LLM_N_CTX = 2048
