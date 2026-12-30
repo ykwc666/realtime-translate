@@ -1,0 +1,157 @@
+# BabelLive 全栈优化学习笔记与面试复盘手册
+
+> 本文档按「**发现问题 → 底层原理 → 改了什么代码 → 真实数据对比 → 踩坑复盘 → 面试怎么讲**」整理，记录 `realtime-translate` → **BabelLive** 从原始原型到纯本地 CPU 实时同传系统的全部关键演进，供后续复习、二开与技术面试直接使用。
+
+---
+
+## 一、演进全景图 & 关键指标跃迁总表
+
+```mermaid
+flowchart LR
+  A["原始原型\n开机20.9s / CT2直译 / 单轨"] --> B["5个架构里程碑\n渐进启动 / 双通道SSE / 双层MT\n语义端点 / Copilot与悬浮窗"]
+  B --> C["纯本地5模型横评\nOpus-MT + 腾讯HY-MT1.5\n+ 懒加载Qwen3.5-0.8B"]
+  C --> D["挑刺审计 + BabelLive\n修7大设计缺陷\n217单测全绿"]
+  D --> E["真实在线语音E2E\n抓出7个实战Bug\nSSE乱码/雪崩/误切"]
+  E --> F["Tier 0 + Tier 1 SOTA加固\nVAD方法Bug/线程治理/无损队列\nKV前缀/GBNF单语Copilot"]
+```
+
+### 真实在线语音 21 条（4 套公开数据集）全链路实测演进
+
+硬件环境：AMD Ryzen 7 4800H（8C/16T，仅 AVX2，无独显，100% 纯本地 CPU）。  
+测试集：`PolyAI/minds14`（中 6 + 英 6）、`edinburghcstr/ami`（真实英语会议 5）、`openslr/librispeech_asr other`（带口音/噪声 4）。
+
+| 核心指标 | 首轮 E2E（未修实战Bug） | 第 2 轮（修 7 个实战Bug） | 最终轮（Tier 0+1 SOTA 加固） |
+|---|---:|---:|---:|
+| 端到端总耗时（21 条 + Copilot + 会后重译） | `6m36s` | `3m10s` | **`2m43s`** |
+| 可开口启动耗时（`ready_to_speak`） | 旧版 `20.9s` | `4.13s` | **`4.13s`**（全栈含 HY-MT 仅 `7.2s`） |
+| 音频线程 CT2 初稿延迟 P50 / P90 | `98.7ms` / `194.5ms` | `93.1ms` / `186.9ms` | **`88.4ms` / `155.1ms`** |
+| 异步 `HY-MT1.5-1.8B` 精修 P50 / P90 | `2193.5ms` / `10732.2ms` | `2122.7ms` / `4336.6ms` | **`1668.4ms` / `2763.3ms`** |
+| 英→中流式乱码 (`mojibake_count`) | 多条（全部 EN→ZH） | `0` | **`0`** |
+| 残留僵尸草稿 / 终态卡 provisional | `0` / `1` | `0` / `0` | **`0` / `0`** |
+| 多轮幻觉 (`!!!!` 塌缩) | `0` | `0` | **`0`**（R3 量化 KV 曾触发，已用数据回退） |
+| SSE 事件推送 / 错误 / 退出耗时 | `448` / 无 / `3.3ms` | `558` / 无 / `2.8ms` | **`487` / 无 / `2.6ms`** |
+| Live Copilot 总结 (`Qwen3.5-0.8B`) | `23.0s` 超时回退 | `13.85s` (`used_llm=True`) | **`10.60s` (`used_llm=True`)** |
+| 会后双轨重译 `wall_ms` / `live_missed` / `live_wrong` | `143.5s`（12 次超时） | `60.0s` / `0` / `0` | **`61.1s` / `0` / `0`** |
+| 退出后残留 `llama-server.exe` | `0` | `0` | **`0`**（已绑 Win32 Job Object） |
+| 自动化单元测试 `pytest -q` | 217 passed | 224 passed | **235 passed, 0 failed** |
+
+---
+
+## 二、五大核心技术专题精讲
+
+### 专题 1：音频前端与神经 VAD —— “漏掉一对括号，整个神经 VAD 变成死代码”
+
+- **关键代码**：[app/vad_stream.py](file:///D:/xuanjian/realtime-translate/app/vad_stream.py)、[presets/local_hymt_hybrid.yaml](file:///D:/xuanjian/realtime-translate/presets/local_hymt_hybrid.yaml)
+- **惊人 Bug 根因**：在 `sherpa-onnx 2.0.4` 中，`VoiceActivityDetector.is_speech_detected` 是一个**绑定方法 (`instancemethod`)**，而不是布尔属性。原代码写了：
+  ```python
+  if self._vad.is_speech_detected:  # 漏了 ()！在 Python 里方法对象永远为 True！
+  ```
+  导致 `TEN-VAD` 的帧级语音门控被彻底绕过，`elif self._speech_started:` 尾静音累积分支变成**死代码**，实际退化成了静态能量门槛 `rms >= 0.035` 且没有 Pre-Roll 缓冲！
+- **修复方式**：
+  1. 封装 `_vad_is_speech_detected(vad)`，兼容 callable 方法与测试 mock 布尔属性。
+  2. 增加 **`300ms` 环形 Pre-Roll 缓冲**（`collections.deque`）：在未开口阶段持续缓存最近 300ms 音频，一旦 VAD 判定开口就把前置 300ms 一起拼到句首，防止吞掉首词起音。
+  3. 用 21 条真实语音 + 5s 纯噪声实测标定：在 `presets/local_hymt_hybrid.yaml` 启用 **`VAD_TEN_THRESHOLD: 0.25` + `VAD_SPEECH_RMS_MIN: 0.012`**（冻结的 `app/config.py` V2 默认值保持不变）。实测 `19/21` 条命中、5s 白噪声（`rms=0.005`）**0 误触发**。
+- **重要踩坑复盘（为什么没默认开激进 AGC2？）**：
+  - 我曾尝试在前端加 `SpeechGatedAgc`（`target_rms=0.08, max_gain=16.0, alpha=0.35`）。虽然极低音量的 `minds14_zh_off240` 被抬起来了，但**隔离实验证明**：`minds14_en_off180`（9.98s 正常音频）在 `AGC=False` 时 `TEN-VAD` 正常切出 `7.3s`，开 `AGC=True` 后反而变成了 `[]`！
+  - **原因**：激进动态增益把词间底噪也放大到了接近语音电平，破坏了神经 VAD 依赖的**语音/静音信噪比对比度**。所以最终将 `VAD_AGC_ENABLED` 默认置为 `False`（保留为可选弱远场开关，并将默认参数调柔和至 `target_rms=0.04, max_gain=6.0`）。
+  - **工程原则**：*任何一个听起来“很高级”的优化，必须跑真实音频 A/B；如果伤害召回率，立刻用数据说话回退。*
+
+---
+
+### 专题 2：流式 ASR、2-Pass 投机并行与语义端点
+
+- **关键代码**：[app/asr_stream.py](file:///D:/xuanjian/realtime-translate/app/asr_stream.py)、[app/semantic_endpoint.py](file:///D:/xuanjian/realtime-translate/app/semantic_endpoint.py)、[app/endpoint_arbiter.py](file:///D:/xuanjian/realtime-translate/app/endpoint_arbiter.py)、[app/asr_obs.py](file:///D:/xuanjian/realtime-translate/app/asr_obs.py)
+- **核心设计**：
+  1. **渐进式并行启动**：先加载 `Paraformer Online` 让用户 `4.13s` 就能开口说话（原 `20.9s`），`SenseVoice 2pass`、`CT2`、`TTS`、`Punct`、`llama-server` 全部放后台线程池并行预热，状态通过 `EventBus` 推给 Web 顶部状态灯。
+  2. **双通道共享同一份 ASR 权重**：`run_duplex` 中 `mic` 与 `loopback` 复用同一个 `StreamingAsr` 实例，直接省下 `~500MB RAM`；关闭时正确调用 `asr.close()`。
+  3. **2-Pass 投机解码**：说话停顿 `0.08–0.25s` 时就提前在后台起 `SenseVoice` 离线精转，真正到句尾收句时直接命中结果（日志可见 `ASR spec hit`），把感知延迟大幅压低。
+- **本轮抓出的两个典型实战 Bug**：
+  1. **英文轨被中文语气词“嗯”误触发快切**：`minds14_en_off120`（`"I have to pay a bill"`）的在线 partial 被中文偏向的 Paraformer 误听成 `"嗯"`，触发了中文 `zh_complete_short`，在 `0.30s` 静音就把句子腰斩为 `"I have to"`。修复：给 `SemanticTurnDetector.assess()` 和 `EndpointArbiter` 全链路透传 `force_src_lang`，英文轨忽略纯非拉丁噪声词。
+  2. **英文双标点（`.。` / `,，`）**：SenseVoice 已输出英文标点时，`OfflinePunctuation` 又叠了一层中文标点。修复：对已含英文标点的英文终句跳过 `ct-punc`，并在 `dedupe_display_punct()` 清理混合双标点。
+
+---
+
+### 专题 3：双层异构本地翻译与 KV-Cache 复用原理
+
+- **关键代码**：[app/translate.py](file:///D:/xuanjian/realtime-translate/app/translate.py)、[app/context_memory.py](file:///D:/xuanjian/realtime-translate/app/context_memory.py)、[app/mt_llm.py](file:///D:/xuanjian/realtime-translate/app/mt_llm.py)、[app/dual_track.py](file:///D:/xuanjian/realtime-translate/app/dual_track.py)
+- **为什么采用“Opus-MT 快层 + 腾讯 HY-MT1.5-1.8B 异步精修”？**
+  - 只用 `Opus-MT (CT2 int8)`：虽然快（`~88ms`），但容易漏译长句后半段、生硬直译（如 `"Read through it"` 译成 `"通过它读取"`），且完全不懂上下文和术语表。
+  - 只用 `HY-MT1.5-1.8B` 同步阻塞翻译：音频采集线程要等 `1.5–2.8s`，通话体验卡顿。
+  - **异步双层协同（核心架构亮点）**：
+    - 音频线程只跑 `Opus-MT` 快层（**P50 `88.4ms` / P90 `155.1ms`**），立刻上屏 `provisional=True` 初稿；
+    - 简单短口语（无术语、无指代）由 `should_refine_with_llm()` 智能路由直接跳过 LLM；
+    - 复杂句推给后台**单 Worker 有界 `RefineScheduler`**，调用 `HY-MT1.5-1.8B` 流式原地替换气泡（`provisional=True -> False`），零僵尸草稿、零阻塞！
+    - **ASR 纠错实例**：最终轮 `minds14_zh_off60` 的 ASR 把 `"联名账户"` 听成了 `"联龄账户"`，CT2 直译为 `"inter-age account"`，而 `HY-MT1.5-1.8B` 结合金融上下文自动纠偏译出 **`"Should I open a joint account with my parents?"`**！
+- **KV-Cache 与 Prompt 工程优化**：
+  1. **块淘汰追加式前缀**（`DialogueMemory.recent_prefix_stable`）：旧滑窗每句弹出最旧一条，导致 Prompt 第 0 个 token 每次都在变、KV-Cache 复用率接近 0%。改为**连续追加 8 轮不动前缀，满块再压回最近 2 轮**。
+  2. **稳定前缀与动态术语解耦**：把每句随机命中的 `glossary_entries` 从 Prompt 开头挪到**稳定上下文之后**，避免单句术语变化击穿前缀缓存。
+  3. **整句精修合并**：长句只给 CT2 拆子句（避免 Opus-MT 漏句）；给 `HY-MT1.5`（≤240 字符）改为整句一次精修，消灭 2–3× 重复 prefill（如 `r5` 从 **`5840ms → 1366ms`，提速 4.2×**）。
+  4. **CT2 动态 `max_decoding_length`**：从写死 `128` 改为 `clamp(1.8 * len(tokens) + 16, 128, 256)`，防止 18–24s 长句初稿被截断。
+- **重要踩坑复盘（Ryzen 7 4800H AVX2 上 `llama-server` 参数隔离实验）**：
+  我在尝试开启 `-fa on -ctk q8_0 -ctv q8_0 --cache-reuse 32 --spec-type ngram-cache` 后，第 3 轮 E2E 在 `minds14_en_off0` 开始出现 `!聞!!!!!!!!!` 幻觉塌缩。随后做了 6 组隔离对比实验（同一套 3 轮中英对话）：
+
+  | 参数组合 | turn1 | turn2 | turn3 | 质量 |
+  |---|---:|---:|---:|---|
+  | **`f16 KV + --cache-reuse 256`（最终保留）** | **`1200ms`** | **`1123ms`** | **`1114ms`** | **最干净准确** |
+  | `-ctk q8_0 -ctv q8_0` | `1159ms` | `1161ms` | `1223ms` | 略退化（`"你不可告人"`） |
+  | `-fa on` | `1202ms` | `1210ms` | `1301ms` | 更慢 |
+  | `--cache-reuse 32` | `1275ms` | `1371ms` | `1391ms` | 更慢 |
+  | `--spec-type ngram-cache` | `1325ms` | `1698ms` | `1502ms` | 慢 +400ms |
+
+  **结论**：小模型 + 无 GPU 的 AVX2 CPU 上，FlashAttention、量化 KV、ngram 投机解码和激进 `cache-reuse 32` 反而增加反量化/回溯开销且破坏多轮稳定性。最终保留 **`-np 1 -t 4 -tb 6 -c 2048 --cache-reuse 256` + `temperature=0.1` + `cache_prompt=True` + `id_slot=0`**，`HY-MT1.5` 稳定在 `P50 1.67s / P90 2.76s` 且零幻觉！
+
+---
+
+### 专题 4：本地 LLM 推理工程与双角色 Copilot
+
+- **关键代码**：[app/mt_llm.py](file:///D:/xuanjian/realtime-translate/app/mt_llm.py)、[app/meeting_copilot.py](file:///D:/xuanjian/realtime-translate/app/meeting_copilot.py)
+- **三大工程实战坑**：
+  1. **AVX-512 非法指令崩溃（`0xc000001d`）**：`llama-cpp-python` 预编译 wheel 含 AVX-512 指令，在 Zen 2（仅 AVX2）上直接闪退。改为托管官方 `llama.cpp` b13810 `llama-server.exe`（multi-ISA 动态分发，2s 内就绪）。
+  2. **SSE UTF-8 乱码引发的“上下文毒化雪崩”（P0 最隐蔽）**：`llama-server.exe` 返回 `Content-Type: text/event-stream` **没有附带 `charset=utf-8`**，Python `requests.iter_lines(decode_unicode=True)` 默认用 `ISO-8859-1` 解码，导致所有英译中流式输出变成 `æˆ‘æƒ³...` 乱码！更要命的是乱码被存进 `DialogueMemory` 后膨胀为上千 byte-fallback token，导致后续每句 prefill 全部撞上 `10s` 超时，会后重译耗时飙到 `143.5s`！
+     - **修复**：强制按原始字节 `raw_bytes.decode("utf-8", errors="replace")` 解码 + 限制上下文总字符数（单条 ≤140 字符、总计 ≤650 字符）。
+  3. **双角色分工（翻译专精 + 通用 Copilot）**：
+     - 腾讯 `HY-MT1.5-1.8B` 是纯翻译专精模型，不做 JSON 指令遵循 → 自动跳过 Copilot（`is_hy_mt_model()`）；
+     - Copilot 懒加载 `Qwen3.5-0.8B-Q4_K_M`（仅 508MB，`1.8s` 启动），采用**单语压缩输入**（中文总结只喂中文、英文回复只喂英文，削减 ~50% prefill）+ **`response_format: json_schema`（llama.cpp 原生 GBNF 约束解码）** + **滚动增量摘要缓存** + **触发 Copilot 时暂停后台 `mt-refine` 让出 CPU**。
+     - 实测效果：Live Copilot 总结从 `23.0s` 超时 → `13.85s` → **`10.60s`**（`used_llm=True`，JSON 解析 0 失败）。
+
+---
+
+### 专题 5：实时系统并发与生产可靠性
+
+- **关键代码**：[app/tts_play.py](file:///D:/xuanjian/realtime-translate/app/tts_play.py)、[app/tts_queue.py](file:///D:/xuanjian/realtime-translate/app/tts_queue.py)、[app/pipeline.py](file:///D:/xuanjian/realtime-translate/app/pipeline.py)、[app/subtitle.py](file:///D:/xuanjian/realtime-translate/app/subtitle.py)、[app/dual_track.py](file:///D:/xuanjian/realtime-translate/app/dual_track.py)
+- **五大并发加固**：
+  1. **8 核 CPU 线程总预算治理**：审查发现 `PiperVoice.load()` 忽略了 `TTS_THREADS=2`，ONNX Runtime 默认开满 16 个逻辑线程，叠加 2 个 `llama-server`（6+6）+ Paraformer(3) + SenseVoice(2) + CT2(4) + Punct(2)，8 个物理核上最多挤了 **~39 个原生线程**。现显式注入 `SessionOptions(intra_op_num_threads=2, inter_op_num_threads=1)`，并将 `llama-server` 设为 `BELOW_NORMAL_PRIORITY_CLASS` (`-t 4 / -tb 6`)，确保后台推理永不饿死音频采集线程。
+  2. **Win32 Job Object + 半开熔断器**：`atexit` 在进程崩溃或强杀时不会触发，会残留 1.5–3GB 的僵尸 `llama-server.exe`。现通过 `ctypes` 绑定 `JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE`，父进程无论怎么死，内核自动回收子进程；连续失败 3 次/60s 自动熔断 30s，立即无感降级 CT2（绝不持锁卡死 30s）。
+  3. **双工 TTS 跨通道“互杀”与静音撕扯修复**：两路 `TtsQueue` 共用同一个 `TtsPlayer` 时，一方 `invalidate()` 调用全局 `stop()` 会拦腰截断另一方的播报；单布尔值 `mute()` 会让先播完的一方提前解开另一方的防回声静音。现改为 **`owner`-scoped `stop(owner=channel)`** + **引用计数静音锁 `RefCountedMute`** + **`play_array()` 加 `RLock` 保护** + **队列上限 `max_queue_depth=3` 防滞后堆积**。
+  4. **无损控制队列 + 高频易失态合并（`SubtitleWriter`）**：原 `_q(maxsize=32)` 满时丢弃最旧项，流式 token 突发会挤丢 `final_ch` 终句。现拆分为无界 FIFO 控制队列（`final_ch`/`ready`/`idle` 零丢失）+ 按 `(channel, utt_id)` 合并的易失槽位（且 `done=True` 具备粘性，迟到的 `done=False` 永远无法覆盖定稿）。
+  5. **异步精修防抢跑 + 有界 `RefineScheduler`**：推迟到 `final_channel()` 之后才投递单 Worker 有界队列（每通道最多排队 2 条，最新优先，超过 `4.5s` 自动丢弃陈旧任务并发送兜底 `done=True`），彻底消除线程风暴、抢跑丢帧和多子句互覆。
+
+---
+
+## 三、高频面试深挖 Q&A（可直接用于简历项目讲述）
+
+### Q1：你的项目亮点是什么？为什么不直接调云端大模型 API？
+> 调云端 API 是“拼 prompt 的套壳”，没有端侧系统和推理工程壁垒。**BabelLive** 主打 **100% 纯本地、纯 CPU、零隐私外泄**，在 8 核 AVX2 笔记本上把 **流式 ASR + 2-Pass 投机并行 + 双层异构翻译（Opus-MT 88ms 快稿 + HY-MT1.5 1.67s 异步精修）+ 双角色 Copilot（Qwen3.5-0.8B）+ 双轨录音零成本说话人分离** 全部跑通，可开口启动仅 `4.13s`，且保留了可插拔的 OpenAI-compatible 扩展接口。
+
+### Q2：在只有 CPU 的笔记本上怎么兼顾“低延迟”和“大模型翻译质量”？
+> 核心是**解耦快慢路径**：音频线程不等待大模型，只走 `CTranslate2 int8 Opus-MT` 快层（P50 `88.4ms`）乐观上屏，并用 `should_refine_with_llm` 把无术语/无指代的短口语直接分流；复杂句推入后台单 Worker 有界 `RefineScheduler`，由腾讯 `HY-MT1.5-1.8B` 流式原地替换气泡。即使 LLM 超时或熔断，用户看到的也是完整 CT2 字幕，零卡顿、零丢句。
+
+### Q3：你做过哪些“看起来应该变快，实测反而变慢或出错”的优化？
+> 有两个印象很深的案例：
+> 1. **前端激进 AGC2**：原本想拉起远场低音量语音，A/B 实测发现 `target_rms=0.08` 会把词间底噪也放大，破坏 `TEN-VAD` 的语音/静音对比度，反而让 `9.98s` 正常英文音频漏检；最后回退 AGC2 并通过帧级探针把 `VAD_TEN_THRESHOLD` 调至 `0.25`、`RMS_MIN` 调至 `0.012`，同时保持白噪声 0 误触。
+> 2. **CPU 上的 `llama-server` 参数**：开启 `-fa on -ctk q8_0 -ctv q8_0 --spec-type ngram-cache --cache-reuse 32` 后，不仅多轮出现 `!聞!!!!` 幻觉，隔离实验还证明比 `f16 KV + --cache-reuse 256` 更慢（`ngram-cache` 单句慢 400ms）。最终坚持用实测数据决定参数。
+
+### Q4：讲一个你排查过最隐蔽的线上/端到端 Bug？
+> 两个：① **SSE UTF-8 乱码引发的超时雪崩**：`llama-server` 响应头漏带 `charset=utf-8`，`requests` 默认按 `ISO-8859-1` 解码把英译中流式结果全变乱码，写入滑窗记忆后膨胀成上千 token，导致后续请求连环 10s 超时，会后重译耗时从 `60s` 炸到 `143.5s`。改成原始字节 UTF-8 解码 + 上下文字符预算裁剪后彻底解决。② **漏括号导致神经 VAD 失效**：`sherpa-onnx` 的 `is_speech_detected` 是方法不是属性，漏了 `()` 导致条件恒真、尾静音分支成死代码。
+
+### Q5：双工通话里同时有“我”和“对方”两路音频，你是怎么解决并发冲突和内存问题的？
+> 四个层面：① 两路复用同一份 `StreamingAsr` 权重省 `~500MB RAM`；② `SessionRecorder` 独立流式写 `mic_raw.wav` + `peer_raw.wav`（`O(1)/块`，消除 `np.concatenate` 的 $O(N^2)$ 拷贝风暴），会后零算力分离说话人；③ 双工共享 `TtsPlayer` 时用 `owner`-scoped `stop(owner)` 防止互相截断，用引用计数 `RefCountedMute` 防止提前解静音产生回声环路；④ `SubtitleWriter` 把无损控制事件（终句/就绪）与高频易失事件（partial/流式 token）分轨。
+
+### Q6：如何避免后台大模型把实时音频采集线程拖卡？
+> ① 治理原生线程超订（修复 Piper 默认占 16 核的坑，显式限流 2 核）；② `llama-server` 启动加 `BELOW_NORMAL_PRIORITY_CLASS`；③ 触发 Copilot 时暂停后台 `mt-refine` 让出 CPU；④ 绑定 Win32 Job Object（`KILL_ON_JOB_CLOSE`）防崩溃留僵尸；⑤ 加半开熔断器，连续失败快速降级。
+
+### Q7：你如何验证 `HY-MT1.5` 确实比 `Opus-MT` 好？有量化证据吗？
+> 先在 18 句对话基准上做了 5 路纯本地横评（`Opus-MT` / `Qwen2.5-1.5B` / `Qwen3.5-0.8B` / `Qwen3.5-2B` / `HY-MT1.5-1.8B`），再拉 4 套外部真实在线语音 21 条跑端到端实测。在 `minds14_zh_off180`、`minds14_en_off2`、`ami_meeting_r28` 上 CT2 出现整句漏译或直译失真，而 `HY-MT1.5` 全部完整自然译出，甚至把 ASR 误听的 `"联龄账户"` 结合上下文纠偏回 `"joint account"`。
+
+### Q8：如果继续往行业第一推进，下一步最值得做什么？
+> ① 英文轨换专用流式 ASR（如 `Zipformer-EN int8`）+ 显式 `language="en"|"zh"` SenseVoice，彻底消除英文轨吐中文/假名幻觉；② 接入音频原生 `smart-turn-v3` ONNX（~8MB）做韵律+语义端点；③ 接入原生 C++ SIMD `WebRTC AEC3` 替代纯 Python NLMS，实现真正外放免提随时插话（Barge-in）；④ Web 端补齐设备热切换控制中心、电平条与会后音画同步回看台。

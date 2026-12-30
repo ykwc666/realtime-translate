@@ -82,6 +82,39 @@ def _event_from_timing(
     )
 
 
+class RefCountedMute:
+    """线程安全的引用计数静音锁：避免双工两路互相提前 unmute 引发回声环路。"""
+
+    def __init__(self, cb: Callable[[bool], None]) -> None:
+        self._cb = cb
+        self._lock = threading.Lock()
+        self._owners: set[str] = set()
+
+    def acquire(self, owner: str) -> None:
+        fire = False
+        with self._lock:
+            was_empty = not self._owners
+            self._owners.add(str(owner))
+            fire = was_empty
+        if fire:
+            self._cb(True)
+
+    def release(self, owner: str) -> None:
+        fire = False
+        with self._lock:
+            if str(owner) in self._owners:
+                self._owners.remove(str(owner))
+                fire = not self._owners
+        if fire:
+            self._cb(False)
+
+    def __call__(self, muted: bool, owner: str = "default") -> None:
+        if muted:
+            self.acquire(owner)
+        else:
+            self.release(owner)
+
+
 class TtsQueue:
     """入队可播报单元；按 (utt_id, seq, version) 丢弃过期任务。"""
 
@@ -92,10 +125,15 @@ class TtsQueue:
         enabled: bool = True,
         on_play_event: Callable[[TtsPlayEvent], None] | None = None,
         loopback_mute_cb: Callable[[bool], None] | None = None,
+        *,
+        channel: str | None = None,
+        max_queue_depth: int = 3,
     ) -> None:
         self.tts = tts
         self.mute_cb = mute_cb
         self.loopback_mute_cb = loopback_mute_cb
+        self.channel = channel
+        self._max_queue_depth = max(1, int(max_queue_depth))
         self.enabled = enabled and tts is not None
         self.on_play_event = on_play_event
         self.stats = TtsQueueStats()
@@ -138,7 +176,10 @@ class TtsQueue:
                 self._min_version[utt_id] = max(prev_v, min_version)
         stop = getattr(self.tts, "stop", None)
         if callable(stop):
-            stop()
+            try:
+                stop(owner=self.channel)
+            except TypeError:
+                stop()
 
     def submit(
         self,
@@ -160,6 +201,17 @@ class TtsQueue:
             if version < self._min_version.get(utt_id, 0):
                 self.stats.dropped += 1
                 return
+            # 有界背压：积压超上限时丢弃最旧未播任务，避免快速连续发言导致播报滞后失控
+            while self._q.qsize() >= self._max_queue_depth:
+                try:
+                    dropped_item = self._q.get_nowait()
+                except queue.Empty:
+                    break
+                if dropped_item is None:
+                    self._q.put(None)
+                    break
+                self.stats.dropped += 1
+                self._pending = max(0, self._pending - 1)
             self._pending += 1
             self._idle.clear()
         self._q.put(
@@ -231,10 +283,13 @@ class TtsQueue:
             if mute_lb:
                 self.loopback_mute_cb(True)
             interrupted = False
+            set_owner = getattr(self.tts, "set_active_owner", None)
             try:
                 if not self._alive(item):
                     self.stats.dropped += 1
                 else:
+                    if callable(set_owner):
+                        set_owner(self.channel)
                     nxt: TtsJob | None = None
                     try:
                         nxt = self._q.get_nowait()
@@ -278,10 +333,12 @@ class TtsQueue:
                             item.text, item.lang, save_wav=False
                         )
                         first_pcm_t = getattr(syn_ready, "first_pcm_ready_t", None)
-                    if pref_thread is not None:
-                        pref_thread.join(timeout=30)
-                        pref_syn = pref_box[0]
                     interrupted = not self._alive(item)
+                    if pref_thread is not None:
+                        # 若当前已被打断，不再傻等预取线程 30s
+                        pref_thread.join(timeout=0.05 if interrupted else 30)
+                        if not pref_thread.is_alive():
+                            pref_syn = pref_box[0]
                     timing = getattr(self.tts, "last_play_timing", None)
                     if syn_ready is not None and getattr(syn_ready, "play_timing", None):
                         timing = syn_ready.play_timing or timing
@@ -314,6 +371,8 @@ class TtsQueue:
                     )
                 )
             finally:
+                if callable(set_owner):
+                    set_owner(None)
                 if mute_mic or mute_lb:
                     if not bool(getattr(config, "FINALIZE_WAIT_TTS", True)):
                         pad = float(

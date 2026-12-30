@@ -67,6 +67,7 @@ MT_LOCAL_GGUF_PATH = MODELS_DIR / "llm" / "HY-MT1.5-1.8B-Q4_K_M.gguf"
 COPILOT_LOCAL_GGUF_PATH = MODELS_DIR / "llm" / "Qwen3.5-0.8B-Q4_K_M.gguf"
 MT_LOCAL_LLAMA_SERVER = MODELS_DIR / "llm" / "bin" / "llama-server.exe"
 MT_LLM_THREADS = 6
+MT_LLM_BATCH_THREADS = 6
 MT_LLM_N_CTX = 2048
 MT_LLM_LOCAL_TIMEOUT_SEC = 10.0
 # 智能短句路由：简单短句（无术语/无指代）直走 CT2/TM (~0-50ms)
@@ -189,6 +190,10 @@ VAD_SPEECH_RMS_MIN = 0.035
 # AMI pipeline ok 41.7%→25%（正常句被切碎 −13），默认保持关闭。
 VAD_WEAK_GAIN_MAX = 0.0
 VAD_WEAK_GAIN_PEAK_MAX = 0.03
+# 轻量前端：80Hz 高通 + SNR 门控 AGC2（默认关保持 V2 冻结口径；preset 开启救回极低音量语音）
+VAD_AGC_ENABLED = False
+# VAD 开说前置环形预卷缓冲（秒），防止吞掉首词起音
+VAD_PREROLL_SEC = 0.30
 
 # 播放 TTS 后继续静音麦（秒），盖住扬声器尾音/房间混响，减轻回授。
 # 仅当 TTS_MUTE_MIC=True 时生效。

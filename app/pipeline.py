@@ -552,18 +552,37 @@ class TranslatePipeline:
             force_src_lang="en",
             label="loopback",
         )
+        from .tts_queue import RefCountedMute
+
+        mic_mute_rc = RefCountedMute(mic.mute)
+        lb_mute_rc = RefCountedMute(lb.mute)
+        eng_mic.tts_q.channel = "mic"
+        eng_lb.tts_q.channel = "loopback"
+
+        def _mic_mute_for_mic(m: bool) -> None:
+            mic_mute_rc.acquire("mic") if m else mic_mute_rc.release("mic")
+
+        def _mic_mute_for_lb(m: bool) -> None:
+            mic_mute_rc.acquire("loopback") if m else mic_mute_rc.release("loopback")
+
+        def _lb_mute_for_mic(m: bool) -> None:
+            lb_mute_rc.acquire("mic") if m else lb_mute_rc.release("mic")
+
+        def _lb_mute_for_lb(m: bool) -> None:
+            lb_mute_rc.acquire("loopback") if m else lb_mute_rc.release("loopback")
+
         if hasattr(eng_mic.tts_q, "set_loopback_mute_cb"):
-            eng_mic.tts_q.set_loopback_mute_cb(lb.mute)
+            eng_mic.tts_q.set_loopback_mute_cb(_lb_mute_for_mic)
         if hasattr(eng_lb.tts_q, "set_loopback_mute_cb"):
-            eng_lb.tts_q.set_loopback_mute_cb(lb.mute)
+            eng_lb.tts_q.set_loopback_mute_cb(_lb_mute_for_lb)
         self._attach_engine(eng_mic)
         self._attach_engine(eng_lb)
         stop = threading.Event()
 
         def _mute_both(muted: bool) -> None:
-            mic.mute(muted)
+            mic_mute_rc.acquire("post_pad") if muted else mic_mute_rc.release("post_pad")
             if config.LOOPBACK_MUTE_ON_TTS:
-                lb.mute(muted)
+                lb_mute_rc.acquire("post_pad") if muted else lb_mute_rc.release("post_pad")
 
         def _run_mic() -> None:
             try:
@@ -578,7 +597,7 @@ class TranslatePipeline:
                     if chunk.size == 0:
                         continue
                     finished = eng_mic.feed_chunk(
-                        chunk, mute_cb=mic.mute, allow_async_partial=True
+                        chunk, mute_cb=_mic_mute_for_mic, allow_async_partial=True
                     )
                     if finished is not None:
                         _post_utt_echo_pad(
@@ -600,7 +619,7 @@ class TranslatePipeline:
                         aec.feed_reference(chunk, config.SAMPLE_RATE)
                     finished = eng_lb.feed_chunk(
                         chunk,
-                        mute_cb=mic.mute if play_lb else None,
+                        mute_cb=_mic_mute_for_lb if play_lb else None,
                         allow_async_partial=True,
                     )
                     if finished is not None and config.LOOPBACK_MUTE_ON_TTS:

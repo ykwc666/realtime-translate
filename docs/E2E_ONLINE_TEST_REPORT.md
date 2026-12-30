@@ -38,22 +38,29 @@
 
 ---
 
-## 3. 修复前后关键指标对比
+## 3. 修复前后关键指标对比（含第 3/最终轮 Tier 0+1 SOTA 加固）
 
-| 指标 | 修复前首轮 E2E | 修复后第二轮 E2E |
-|---|---:|---:|
-| 端到端总耗时 | `6m36s` | **`3m10s`** |
-| 音频线程 CT2 初稿延迟 P50 / P90 | `98.7ms` / `194.5ms` | **`93.1ms` / `186.9ms`** |
-| 异步 `HY-MT1.5` 精修延迟 P50 / P90 | `2193.5ms` / `10732.2ms`（超时） | **`2122.7ms` / `4336.6ms`** |
-| 英→中乱码条数 (`mojibake_count`) | 多条（全部流式 EN→ZH） | **`0`** |
-| 残留僵尸草稿 (`zombie_drafts`) | `0` | **`0`** |
-| 终态仍停留在 provisional 的条数 | `1` | **`0`** |
-| SSE 实时推送事件 / 错误 / 退出耗时 | `448` / `None` / `3.3ms` | **`558` / `None` / `2.8ms`** |
-| Live Copilot 总结 (`Qwen3.5-0.8B`) | `used_llm=False`（23.0s 超时） | **`used_llm=True`（13.8s）** |
-| Live Copilot 3 条回复 (`Qwen3.5-0.8B`) | `used_llm=True`（6.9s） | **`used_llm=True`（4.9s）** |
-| 会后双轨重译 `wall_ms` / `live_missed` | `143.5s`（12 次超时） | **`60.0s`（0 次超时，`live_missed=0`）** |
-| 会后 `summary.md` LLM 生成 | `used_llm=False`（10s 超时） | **`used_llm=True`** |
-| 退出后残留 `llama-server.exe` | `0` | **`0`** |
+| 指标 | 首轮 E2E（未修实战Bug） | 第 2 轮（修 7 个实战Bug） | 最终轮（Tier 0+1 SOTA 加固） |
+|---|---:|---:|---:|
+| 端到端总耗时 | `6m36s` | `3m10s` | **`2m43s`** |
+| 全栈冷启动（含 HY-MT sidecar） | `6.8s` | `6.9s` | **`7.2s`**（R4 `6.4s`） |
+| 音频线程 CT2 初稿延迟 P50 / P90 | `98.7ms` / `194.5ms` | `93.1ms` / `186.9ms` | **`88.4ms` / `155.1ms`** |
+| 异步 `HY-MT1.5` 精修延迟 P50 / P90 | `2193.5ms` / `10732.2ms`（超时） | `2122.7ms` / `4336.6ms` | **`1668.4ms` / `2763.3ms`** |
+| 命中语音片段数（共 21 条） | `19 / 21`（多条乱码/截断） | `20 / 21` | `18 / 21`（含 `off60` 纠偏回 `joint account`、`off240` 全长 15s） |
+| 英→中乱码条数 (`mojibake_count`) | 多条（全部流式 EN→ZH） | `0` | **`0`** |
+| 残留僵尸草稿 (`zombie_drafts`) | `0` | `0` | **`0`** |
+| 终态仍停留在 provisional 的条数 | `1` | `0` | **`0`** |
+| 多轮幻觉塌缩 (`!!!!`) | `0` | `0` | **`0`** |
+| SSE 实时推送事件 / 错误 / 退出耗时 | `448` / `None` / `3.3ms` | `558` / `None` / `2.8ms` | **`487` / `None` / `2.6ms`** |
+| Live Copilot 总结 (`Qwen3.5-0.8B`) | `used_llm=False`（23.0s 超时） | `used_llm=True`（13.8s） | **`used_llm=True`（10.6s）** |
+| Live Copilot 3 条回复 (`Qwen3.5-0.8B`) | `used_llm=True`（6.9s） | `used_llm=True`（4.9s） | **`used_llm=True`（5.9s）** |
+| 会后双轨重译 `wall_ms` / `live_missed` / `live_wrong` | `143.5s`（12 次超时） | `60.0s` / `0` / `0` | **`61.1s` / `0` / `0`** |
+| 会后 `summary.md` LLM 生成 | `used_llm=False`（10s 超时） | `used_llm=True` | **`used_llm=True`** |
+| 退出后残留 `llama-server.exe` | `0` | `0` | **`0`** |
+
+> **关键 A/B 回退复盘**（详细原理见 [`OPTIMIZATION_LEARNING_NOTES.md`](OPTIMIZATION_LEARNING_NOTES.md)）：
+> - 在 Ryzen 7 4800H（AVX2）上，第 3 轮实验性开启 `-fa on -ctk q8_0 -ctv q8_0 --cache-reuse 32 --spec-type ngram-cache` 触发了 `HY-MT1.5` 长对话幻觉且隔离实验证明单句慢 `100–400ms`；最终保留实测最快且零幻觉的 **`-np 1 -t 4 -tb 6 -c 2048 --cache-reuse 256` + `f16 KV`**。
+> - 激进前端 `AGC2`（`target_rms=0.08, max_gain=16`）会放大词间底噪破坏 `TEN-VAD` 静音对比度（`minds14_en_off180` 漏检）；最终在 preset 中关闭 `VAD_AGC_ENABLED`，改为标定 **`VAD_TEN_THRESHOLD: 0.25` + `VAD_SPEECH_RMS_MIN: 0.012`**（白噪声 `rms=0.005` 零误触发）。
 
 ---
 

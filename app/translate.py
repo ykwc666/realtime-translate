@@ -242,6 +242,14 @@ class Translator:
             return True
         return not _is_simple_short_utterance(t, src_lang)
 
+    def _context_turns(self) -> list:
+        if self.memory is None:
+            return []
+        stable_fn = getattr(self.memory, "recent_prefix_stable", None)
+        if callable(stable_fn):
+            return stable_fn()
+        return self.memory.recent()
+
     def refine_with_llm(
         self,
         text: str,
@@ -255,7 +263,7 @@ class Translator:
         text = (text or "").strip()
         if not text:
             return None
-        ctx_turns = self.memory.recent() if self.memory is not None else []
+        ctx_turns = self._context_turns()
         direction = f"{src_lang}-{tgt_lang}"
         gloss_hits = (
             self.glossary.match_relevant(text, direction=direction)
@@ -333,7 +341,7 @@ class Translator:
                 src, tgt, translated, ms, from_tm=from_tm, mt_raw=raw, engine="ct2"
             )
 
-        ctx_turns = self.memory.recent() if self.memory is not None else []
+        ctx_turns = self._context_turns()
         direction = f"{src}-{tgt}"
         gloss_hits = (
             self.glossary.match_relevant(text, direction=direction)
@@ -450,20 +458,21 @@ class Translator:
         ids = tok.encode(text, truncation=True, max_length=256)
         tokens = tok.convert_ids_to_tokens(ids)
         kw = self._ct2_decode_kwargs(text)
+        max_dec = max(128, min(256, int(len(tokens) * 1.8) + 16))
         try:
             results = mt.translate_batch(
                 [tokens],
                 beam_size=kw["beam_size"],
                 no_repeat_ngram_size=kw["no_repeat_ngram_size"],
                 repetition_penalty=kw["repetition_penalty"],
-                max_decoding_length=128,
+                max_decoding_length=max_dec,
             )
         except TypeError as exc:
             print(f"[MT decode fallback] {exc}")
             results = mt.translate_batch(
                 [tokens],
                 beam_size=1,
-                max_decoding_length=128,
+                max_decoding_length=max_dec,
             )
         out_tokens = results[0].hypotheses[0]
         return tok.decode(

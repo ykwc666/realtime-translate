@@ -61,3 +61,10 @@ cd /d D:\xuanjian\realtime-translate
 .venv\Scripts\python.exe scripts\download_local_llm.py --model qwen3.5-0.8b
 .venv\Scripts\python.exe -m pytest -q
 ```
+
+---
+
+## 三、技术文档与学习复盘
+
+- **[优化学习笔记与面试复盘手册](docs/OPTIMIZATION_LEARNING_NOTES.md)**：完整记录从原型到纯 CPU 本地 SOTA 的架构演进、KV-Cache / VAD / 并发可靠性踩坑复盘与 8 道高频面试深挖 Q&A。
+- **[真实在线语音端到端实测报告](docs/E2E_ONLINE_TEST_REPORT.md)**：4 套公开数据集（21 条真实语音）三轮实测指标、抓出的实战 Bug 及 A/B 回退记录。

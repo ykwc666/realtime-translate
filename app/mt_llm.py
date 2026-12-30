@@ -8,6 +8,8 @@
 from __future__ import annotations
 
 import atexit
+import collections
+import ctypes
 import json
 import os
 import re
@@ -113,11 +115,11 @@ _MAX_CONTEXT_TOTAL_CHARS = 650
 def _cap_context_turns(
     context_turns: list[Turn] | None,
     *,
-    max_turns: int = 5,
+    max_turns: int = 8,
     max_turn_chars: int = _MAX_CONTEXT_TURN_CHARS,
     max_total_chars: int = _MAX_CONTEXT_TOTAL_CHARS,
 ) -> list[tuple[str, str, str]]:
-    """裁剪上下文防止单条长独白塞爆本地 CPU prefill（优先保留最近几轮）。"""
+    """裁剪上下文防止单条长独白塞爆本地 CPU prefill（支持 8 轮块淘汰追加前缀）。"""
     if not context_turns:
         return []
     kept: list[tuple[str, str, str]] = []
@@ -149,15 +151,17 @@ def build_translation_messages(
 ) -> list[dict[str, str]]:
     capped_ctx = _cap_context_turns(context_turns)
     if is_hy_mt_model(model_name):
-        # 腾讯 HY-MT1.5 官方无 system_prompt 模板（术语干预 + 上下文翻译）
+        # 腾讯 HY-MT1.5 官方无 system_prompt 模板：
+        # 将稳定上下文放在前面、单句动态命中术语放在后面，避免每句术语变化击穿 KV-Cache 前缀！
         tgt_zh = "英语" if tgt_lang == "en" else "中文"
         parts: list[str] = []
+        if capped_ctx:
+            c_lines = [f"{s} -> {g}" for _role, s, g in capped_ctx]
+            parts.append("\n".join(c_lines))
         if glossary_entries:
             g_lines = [f"{e['src']} 翻译成 {e['tgt']}" for e in glossary_entries]
             parts.append("参考下面的翻译：\n" + "\n".join(g_lines))
         if capped_ctx:
-            c_lines = [f"{s} -> {g}" for _role, s, g in capped_ctx]
-            parts.append("\n".join(c_lines))
             parts.append(
                 f"参考上面的信息，把下面的文本翻译成{tgt_zh}，注意不需要翻译上文，也不要额外解释：\n{text}"
             )
@@ -169,12 +173,12 @@ def build_translation_messages(
 
     tgt_name = "English" if tgt_lang == "en" else "Chinese"
     user_parts: list[str] = []
-    if glossary_entries:
-        g_lines = [f"{e['src']}=>{e['tgt']}" for e in glossary_entries]
-        user_parts.append("Glossary: " + "; ".join(g_lines))
     if capped_ctx:
         c_lines = [f"[{role}] {s} -> {g}" for role, s, g in capped_ctx]
         user_parts.append("Context:\n" + "\n".join(c_lines))
+    if glossary_entries:
+        g_lines = [f"{e['src']}=>{e['tgt']}" for e in glossary_entries]
+        user_parts.append("Glossary: " + "; ".join(g_lines))
     user_parts.append(f"Translate to {tgt_name}:\n{text}")
     return [
         {"role": "system", "content": _STATIC_INTERPRETER_SYSTEM_PROMPT},
@@ -189,7 +193,8 @@ class LlmTranslator:
         self.cfg = cfg or LlmMtConfig.from_env_and_config()
         self._session = requests.Session()
         host = (urlparse(self.cfg.base_url).hostname or "").lower()
-        if host in ("127.0.0.1", "localhost", "::1"):
+        self._is_local = host in ("127.0.0.1", "localhost", "::1")
+        if self._is_local:
             # 防止 Windows 系统代理劫持本地回环请求
             self._session.trust_env = False
 
@@ -214,6 +219,10 @@ class LlmTranslator:
         max_tokens: int = 256,
         temperature: float | None = None,
         timeout_sec: float | None = None,
+        response_format: dict[str, Any] | None = None,
+        cache_prompt: bool = False,
+        stop: list[str] | None = None,
+        top_k: int | None = None,
     ) -> str:
         payload: dict[str, Any] = {
             "model": self.cfg.model,
@@ -224,6 +233,15 @@ class LlmTranslator:
         }
         if self.cfg.disable_thinking:
             payload["chat_template_kwargs"] = {"enable_thinking": False}
+        if response_format is not None:
+            payload["response_format"] = response_format
+        if cache_prompt:
+            payload["cache_prompt"] = True
+            payload["id_slot"] = 0
+        if stop:
+            payload["stop"] = list(stop)
+        if top_k is not None:
+            payload["top_k"] = int(top_k)
         to = self.cfg.timeout_sec if timeout_sec is None else float(timeout_sec)
         try:
             resp = self._session.post(
@@ -307,11 +325,20 @@ class LlmTranslator:
             glossary_entries=glossary_entries,
             model_name=self.cfg.model,
         )
+        dyn_max_tokens = max(48, min(256, int(len(text or "") * 2.5) + 24))
+        extra_kw: dict[str, Any] = {}
+        if getattr(self, "_is_local", False):
+            extra_kw = {
+                "temperature": 0.1,
+                "stop": ["\n\n"],
+                "cache_prompt": True,
+            }
         raw = self.chat_text(
             messages,
             stream=on_token is not None,
             on_token=on_token,
-            max_tokens=192,
+            max_tokens=dyn_max_tokens,
+            **extra_kw,
         )
         cleaned = _clean_llm_output(raw)
         ms = (time.perf_counter() - t0) * 1000.0
@@ -329,8 +356,87 @@ def _pick_free_port() -> int:
         return int(s.getsockname()[1])
 
 
+def _attach_win32_kill_on_close_job(pid: int) -> int | None:
+    """绑定 Windows Job Object（KILL_ON_JOB_CLOSE），确保父进程崩溃也不留僵尸 llama-server。"""
+    if sys.platform != "win32":
+        return None
+    try:
+        kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+
+        class _IO_COUNTERS(ctypes.Structure):
+            _fields_ = [
+                ("ReadOperationCount", ctypes.c_uint64),
+                ("WriteOperationCount", ctypes.c_uint64),
+                ("OtherOperationCount", ctypes.c_uint64),
+                ("ReadTransferCount", ctypes.c_uint64),
+                ("WriteTransferCount", ctypes.c_uint64),
+                ("OtherTransferCount", ctypes.c_uint64),
+            ]
+
+        class _JOBOBJECT_BASIC_LIMIT_INFORMATION(ctypes.Structure):
+            _fields_ = [
+                ("PerProcessUserTimeLimit", ctypes.c_int64),
+                ("PerJobUserTimeLimit", ctypes.c_int64),
+                ("LimitFlags", ctypes.c_uint32),
+                ("MinimumWorkingSetSize", ctypes.c_size_t),
+                ("MaximumWorkingSetSize", ctypes.c_size_t),
+                ("ActiveProcessLimit", ctypes.c_uint32),
+                ("Affinity", ctypes.c_size_t),
+                ("PriorityClass", ctypes.c_uint32),
+                ("SchedulingClass", ctypes.c_uint32),
+            ]
+
+        class _JOBOBJECT_EXTENDED_LIMIT_INFORMATION(ctypes.Structure):
+            _fields_ = [
+                ("BasicLimitInformation", _JOBOBJECT_BASIC_LIMIT_INFORMATION),
+                ("IoInfo", _IO_COUNTERS),
+                ("ProcessMemoryLimit", ctypes.c_size_t),
+                ("JobMemoryLimit", ctypes.c_size_t),
+                ("PeakProcessMemoryUsed", ctypes.c_size_t),
+                ("PeakJobMemoryUsed", ctypes.c_size_t),
+            ]
+
+        job = kernel32.CreateJobObjectW(None, None)
+        if not job:
+            return None
+        info = _JOBOBJECT_EXTENDED_LIMIT_INFORMATION()
+        info.BasicLimitInformation.LimitFlags = 0x2000  # JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE
+        ok = kernel32.SetInformationJobObject(
+            job, 9, ctypes.byref(info), ctypes.sizeof(info)
+        )
+        if not ok:
+            kernel32.CloseHandle(job)
+            return None
+        proc_handle = kernel32.OpenProcess(0x0101, False, int(pid))  # PROCESS_TERMINATE | PROCESS_SET_QUOTA
+        if not proc_handle:
+            kernel32.CloseHandle(job)
+            return None
+        try:
+            assigned = kernel32.AssignProcessToJobObject(job, proc_handle)
+        finally:
+            kernel32.CloseHandle(proc_handle)
+        if not assigned:
+            kernel32.CloseHandle(job)
+            return None
+        return int(job)
+    except Exception:  # noqa: BLE001
+        return None
+
+
+def _close_win32_handle(handle: int | None) -> None:
+    if handle and sys.platform == "win32":
+        try:
+            ctypes.windll.kernel32.CloseHandle(ctypes.c_void_p(handle))
+        except Exception:  # noqa: BLE001
+            pass
+
+
 class LocalLlamaTranslator:
-    """托管本地 llama-server.exe sidecar（官方 multi-ISA AVX2 CPU + KV-cache 复用）。"""
+    """托管本地 llama-server.exe sidecar（AVX2 + KV-cache 复用 + Job Object + 熔断保护）。"""
+
+    _CB_FAIL_THRESHOLD = 3
+    _CB_WINDOW_SEC = 60.0
+    _CB_OPEN_SEC = 30.0
 
     def __init__(
         self,
@@ -339,7 +445,8 @@ class LocalLlamaTranslator:
         server_exe: Path | str | None = None,
         n_ctx: int | None = None,
         n_threads: int | None = None,
-        temperature: float = 0.1,
+        n_threads_batch: int | None = None,
+        temperature: float = 0.0,
     ) -> None:
         self.model_path = Path(
             model_path
@@ -363,15 +470,47 @@ class LocalLlamaTranslator:
         self.n_threads = int(
             n_threads if n_threads is not None else getattr(config, "MT_LLM_THREADS", 6)
         )
+        self.n_threads_batch = int(
+            n_threads_batch
+            if n_threads_batch is not None
+            else getattr(config, "MT_LLM_BATCH_THREADS", max(self.n_threads, 6))
+        )
         self.temperature = float(temperature)
         self._proc: subprocess.Popen | None = None
+        self._job_handle: int | None = None
+        self._stderr_file = None
         self._client: LlmTranslator | None = None
         self._port: int | None = None
         self._load_lock = threading.Lock()
         self._req_lock = threading.Lock()
         self._ready = threading.Event()
         self._load_error: Exception | None = None
+        self._fail_times: collections.deque[float] = collections.deque(maxlen=8)
+        self._circuit_open_until: float = 0.0
         atexit.register(self.close)
+
+    def _check_circuit(self) -> None:
+        now = time.monotonic()
+        if self._circuit_open_until > now:
+            remain = self._circuit_open_until - now
+            raise LlmUnavailableError(f"LLM 熔断保护中（{remain:.0f}s 后半开探测）")
+
+    def _note_failure(self) -> None:
+        now = time.monotonic()
+        self._fail_times.append(now)
+        while self._fail_times and (now - self._fail_times[0]) > self._CB_WINDOW_SEC:
+            self._fail_times.popleft()
+        if len(self._fail_times) >= self._CB_FAIL_THRESHOLD:
+            self._circuit_open_until = now + self._CB_OPEN_SEC
+            print(
+                f"[LLM circuit OPEN] {self.model_path.name} 连续失败 {len(self._fail_times)} 次，"
+                f"熔断 {self._CB_OPEN_SEC:.0f}s（降级 CT2）",
+                flush=True,
+            )
+
+    def _note_success(self) -> None:
+        self._fail_times.clear()
+        self._circuit_open_until = 0.0
 
     def close(self) -> None:
         proc = self._proc
@@ -386,6 +525,15 @@ class LocalLlamaTranslator:
                     proc.kill()
                 except Exception:  # noqa: BLE001
                     pass
+        if self._job_handle is not None:
+            _close_win32_handle(self._job_handle)
+            self._job_handle = None
+        if self._stderr_file is not None:
+            try:
+                self._stderr_file.close()
+            except Exception:  # noqa: BLE001
+                pass
+            self._stderr_file = None
 
     def _ensure_loaded(self) -> LlmTranslator:
         if self._client is not None and self._proc is not None and self._proc.poll() is None:
@@ -409,6 +557,8 @@ class LocalLlamaTranslator:
             t0 = time.perf_counter()
             port = _pick_free_port()
             is_qwen3 = "qwen3" in self.model_path.name.lower()
+            # 实测（Ryzen 7 4800H AVX2）：f16 KV + --cache-reuse 256 最快且无多轮量化幻觉；
+            # -fa on / -ctk q8_0 / --spec-type ngram-cache 在该 CPU 上更慢且长对话易塌缩
             cmd = [
                 str(self.server_exe),
                 "-m",
@@ -417,8 +567,12 @@ class LocalLlamaTranslator:
                 "127.0.0.1",
                 "--port",
                 str(port),
+                "-np",
+                "1",
                 "-t",
                 str(self.n_threads),
+                "-tb",
+                str(self.n_threads_batch),
                 "-c",
                 str(self.n_ctx),
                 "--cache-reuse",
@@ -426,20 +580,31 @@ class LocalLlamaTranslator:
             ]
             if is_qwen3:
                 cmd.extend(["--reasoning", "off", "--reasoning-budget", "0"])
+            try:
+                config.CACHE_DIR.mkdir(parents=True, exist_ok=True)
+                log_path = config.CACHE_DIR / f"llama_server_{self.model_path.stem}.log"
+                self._stderr_file = open(log_path, "wb")
+            except OSError:
+                self._stderr_file = None
             kwargs: dict[str, Any] = {
                 "stdout": subprocess.DEVNULL,
-                "stderr": subprocess.DEVNULL,
+                "stderr": self._stderr_file if self._stderr_file is not None else subprocess.DEVNULL,
                 "cwd": str(self.server_exe.parent),
             }
             if sys.platform == "win32":
-                kwargs["creationflags"] = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+                # BELOW_NORMAL_PRIORITY_CLASS 防止后台 LLM 抢占音频/ASR 线程
+                kwargs["creationflags"] = (
+                    getattr(subprocess, "CREATE_NO_WINDOW", 0) | 0x00004000
+                )
             try:
                 print(
-                    f"[load] 启动本地 llama-server ({self.model_path.name}, threads={self.n_threads}, port={port})…",
+                    f"[load] 启动本地 llama-server ({self.model_path.name}, "
+                    f"t={self.n_threads}/tb={self.n_threads_batch}, port={port})…",
                     flush=True,
                 )
                 proc = subprocess.Popen(cmd, **kwargs)
                 self._proc = proc
+                self._job_handle = _attach_win32_kill_on_close_job(proc.pid)
                 self._port = port
                 health_sess = requests.Session()
                 health_sess.trust_env = False
@@ -527,17 +692,33 @@ class LocalLlamaTranslator:
         max_tokens: int = 256,
         temperature: float | None = None,
         timeout_sec: float | None = None,
+        response_format: dict[str, Any] | None = None,
+        cache_prompt: bool = False,
+        stop: list[str] | None = None,
+        top_k: int | None = None,
     ) -> str:
+        self._check_circuit()
         with self._req_lock:
-            client = self._ensure_loaded()
-            return client.chat_text(
-                messages,
-                stream=stream,
-                on_token=on_token,
-                max_tokens=max_tokens,
-                temperature=temperature,
-                timeout_sec=timeout_sec,
-            )
+            self._check_circuit()
+            try:
+                client = self._ensure_loaded()
+                out = client.chat_text(
+                    messages,
+                    stream=stream,
+                    on_token=on_token,
+                    max_tokens=max_tokens,
+                    temperature=temperature,
+                    timeout_sec=timeout_sec,
+                    response_format=response_format,
+                    cache_prompt=cache_prompt,
+                    stop=stop,
+                    top_k=top_k,
+                )
+                self._note_success()
+                return out
+            except LlmError:
+                self._note_failure()
+                raise
 
     def translate(
         self,
@@ -549,16 +730,24 @@ class LocalLlamaTranslator:
         glossary_entries: list[dict[str, str]] | None = None,
         on_token: Callable[[str], None] | None = None,
     ) -> LlmTranslateResult:
+        self._check_circuit()
         with self._req_lock:
-            client = self._ensure_loaded()
-            return client.translate(
-                text,
-                src_lang,
-                tgt_lang,
-                context_turns=context_turns,
-                glossary_entries=glossary_entries,
-                on_token=on_token,
-            )
+            self._check_circuit()
+            try:
+                client = self._ensure_loaded()
+                out = client.translate(
+                    text,
+                    src_lang,
+                    tgt_lang,
+                    context_turns=context_turns,
+                    glossary_entries=glossary_entries,
+                    on_token=on_token,
+                )
+                self._note_success()
+                return out
+            except LlmError:
+                self._note_failure()
+                raise
 
 
 def create_llm_translator(

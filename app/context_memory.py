@@ -29,6 +29,8 @@ class DialogueMemory:
             maxlen=max(self.max_turns, int(history_cap))
         )
         self._lock = threading.Lock()
+        self._total_added = 0
+        self._prefix_anchor = 0
 
     def add_turn(
         self,
@@ -55,6 +57,7 @@ class DialogueMemory:
         )
         with self._lock:
             self._turns.append(turn)
+            self._total_added += 1
 
     def recent(self, n: int | None = None) -> list[Turn]:
         k = self.max_turns if n is None else max(0, int(n))
@@ -62,6 +65,22 @@ class DialogueMemory:
             if k == 0:
                 return []
             return list(self._turns)[-k:]
+
+    def recent_prefix_stable(
+        self, block_size: int = 8, keep_after_compact: int = 2
+    ) -> list[Turn]:
+        """块淘汰追加式滑窗：连续 block_size 轮保持前缀字节完全一致，最大化 KV-Cache 命中率。"""
+        bs = max(1, int(block_size))
+        keep = max(0, min(bs, int(keep_after_compact)))
+        with self._lock:
+            if not self._turns:
+                return []
+            span = self._total_added - self._prefix_anchor
+            if span > bs:
+                self._prefix_anchor = max(0, self._total_added - keep)
+            base_idx = self._total_added - len(self._turns)
+            rel_start = max(0, self._prefix_anchor - base_idx)
+            return list(self._turns)[rel_start:]
 
     def since(self, window_sec: float = 120.0, now: float | None = None) -> list[Turn]:
         cutoff = (time.time() if now is None else float(now)) - max(0.0, float(window_sec))
@@ -78,6 +97,8 @@ class DialogueMemory:
     def clear(self) -> None:
         with self._lock:
             self._turns.clear()
+            self._total_added = 0
+            self._prefix_anchor = 0
 
     def __len__(self) -> int:
         with self._lock:

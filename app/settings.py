@@ -34,6 +34,8 @@ class PipelineConfig:
     VAD_SILENCE_SEC: float = 0.45
     VAD_SPEECH_RMS_MIN: float = 0.035
     VAD_MAX_UTT_SEC: float = 15.0
+    VAD_AGC_ENABLED: bool = False
+    VAD_PREROLL_SEC: float = 0.30
 
     MIC_DENOISE: bool = False
     MIC_AEC_ENABLED: bool = False
@@ -56,6 +58,7 @@ class PipelineConfig:
     COPILOT_LOCAL_GGUF_PATH: str = str(getattr(config, "COPILOT_LOCAL_GGUF_PATH", config.MT_LOCAL_GGUF_PATH))
     MT_LLM_MODEL: str = "qwen2.5:1.5b"
     MT_LLM_THREADS: int = 6
+    MT_LLM_BATCH_THREADS: int = 6
     MT_SMART_ROUTE_SIMPLE: bool = False
     MT_HYBRID_ASYNC_REFINE: bool = True
 

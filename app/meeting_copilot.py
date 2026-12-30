@@ -53,6 +53,87 @@ def _turns_to_transcript(turns: list[Turn]) -> str:
     return "\n".join(f"[{t.role_label()}] {t.src} ({t.tgt})" for t in turns)
 
 
+def _turns_to_monolingual(turns: list[Turn], target_lang: str = "zh") -> str:
+    """单语压缩转录：中文总结只喂中文、英文回复只喂英文，削减 ~50% prefill tokens。"""
+    lines: list[str] = []
+    want = (target_lang or "zh").lower()
+    for t in turns:
+        if t.src_lang == want and t.src:
+            txt = t.src
+        elif t.tgt_lang == want and t.tgt:
+            txt = t.tgt
+        else:
+            txt = t.src or t.tgt
+        if txt:
+            lines.append(f"[{t.role_label()}] {txt}")
+    return "\n".join(lines)
+
+
+_SUMMARY_JSON_SCHEMA: dict[str, Any] = {
+    "type": "json_schema",
+    "json_schema": {
+        "name": "meeting_summary",
+        "strict": True,
+        "schema": {
+            "type": "object",
+            "properties": {
+                "summary": {"type": "string"},
+                "key_points": {"type": "array", "items": {"type": "string"}, "maxItems": 4},
+                "open_questions": {"type": "array", "items": {"type": "string"}, "maxItems": 4},
+            },
+            "required": ["summary", "key_points", "open_questions"],
+            "additionalProperties": False,
+        },
+    },
+}
+
+_REPLIES_JSON_SCHEMA: dict[str, Any] = {
+    "type": "json_schema",
+    "json_schema": {
+        "name": "reply_suggestions",
+        "strict": True,
+        "schema": {
+            "type": "object",
+            "properties": {
+                "replies": {
+                    "type": "array",
+                    "items": {
+                        "type": "object",
+                        "properties": {
+                            "style": {"type": "string"},
+                            "text": {"type": "string"},
+                        },
+                        "required": ["style", "text"],
+                        "additionalProperties": False,
+                    },
+                    "maxItems": 4,
+                }
+            },
+            "required": ["replies"],
+            "additionalProperties": False,
+        },
+    },
+}
+
+_POST_SUMMARY_JSON_SCHEMA: dict[str, Any] = {
+    "type": "json_schema",
+    "json_schema": {
+        "name": "post_meeting_summary",
+        "strict": True,
+        "schema": {
+            "type": "object",
+            "properties": {
+                "summary": {"type": "string"},
+                "decisions": {"type": "array", "items": {"type": "string"}, "maxItems": 6},
+                "actions": {"type": "array", "items": {"type": "string"}, "maxItems": 6},
+            },
+            "required": ["summary", "decisions", "actions"],
+            "additionalProperties": False,
+        },
+    },
+}
+
+
 def extract_candidate_terms(
     texts: list[str],
     *,
@@ -87,10 +168,47 @@ class MeetingCopilot:
         memory: DialogueMemory,
         glossary: GlossaryStore,
         llm_client: LlmTranslator | None = None,
+        pause_refine_cb: Any = None,
     ) -> None:
         self.memory = memory
         self.glossary = glossary
         self.llm_client = llm_client
+        self.pause_refine_cb = pause_refine_cb
+        self._rolling_summary: str = ""
+        self._rolling_last_ts: float = 0.0
+
+    def _call_chat_structured(
+        self,
+        messages: list[dict[str, str]],
+        *,
+        response_format: dict[str, Any],
+        max_tokens: int,
+        timeout_sec: float,
+    ) -> str:
+        pause = self.pause_refine_cb
+        if callable(pause):
+            pause(True)
+        try:
+            try:
+                return self.llm_client.chat_text(
+                    messages,
+                    stream=False,
+                    max_tokens=max_tokens,
+                    temperature=0.0,
+                    timeout_sec=timeout_sec,
+                    response_format=response_format,
+                    cache_prompt=True,
+                )
+            except TypeError:
+                return self.llm_client.chat_text(
+                    messages,
+                    stream=False,
+                    max_tokens=max_tokens,
+                    timeout_sec=timeout_sec,
+                )
+        finally:
+            if callable(pause):
+                pause(False)
 
     def _can_use_llm_for_copilot(self) -> bool:
         """HY-MT1.5 为纯翻译专精模型，跳过 JSON 摘要/回复生成，避免白等超时。"""
@@ -115,23 +233,39 @@ class MeetingCopilot:
                 "used_llm": False,
             }
         if self._can_use_llm_for_copilot():
+            delta_turns = (
+                [t for t in turns if t.ts > self._rolling_last_ts]
+                if self._rolling_summary and self._rolling_last_ts > 0
+                else turns
+            )
+            if self._rolling_summary and delta_turns:
+                user_body = (
+                    f"已有摘要：{self._rolling_summary}\n\n新增对话：\n"
+                    f"{_turns_to_monolingual(delta_turns, 'zh')}"
+                )
+            else:
+                user_body = _turns_to_monolingual(turns, "zh")
             messages = [
                 {
                     "role": "system",
-                    "content": (
-                        "Summarize the recent bilingual meeting transcript in concise Chinese. "
-                        "Return strict JSON: "
-                        '{"summary":"...","key_points":["..."],"open_questions":["..."]}'
-                    ),
+                    "content": "Summarize the meeting transcript concisely in Chinese. Return strict JSON.",
                 },
-                {"role": "user", "content": _turns_to_transcript(turns)},
+                {"role": "user", "content": user_body},
             ]
             try:
-                raw = self.llm_client.chat_text(messages, stream=False, max_tokens=400, timeout_sec=30.0)
+                raw = self._call_chat_structured(
+                    messages,
+                    response_format=_SUMMARY_JSON_SCHEMA,
+                    max_tokens=260,
+                    timeout_sec=30.0,
+                )
                 parsed = _extract_json_block(raw)
                 if parsed and parsed.get("summary"):
+                    summ_txt = str(parsed.get("summary") or "")
+                    self._rolling_summary = summ_txt
+                    self._rolling_last_ts = max(t.ts for t in turns)
                     return {
-                        "summary": str(parsed.get("summary") or ""),
+                        "summary": summ_txt,
                         "key_points": [str(x) for x in (parsed.get("key_points") or [])][:6],
                         "open_questions": [str(x) for x in (parsed.get("open_questions") or [])][:6],
                         "used_llm": True,
@@ -165,15 +299,19 @@ class MeetingCopilot:
                 {
                     "role": "system",
                     "content": (
-                        f"Based on the conversation, generate {int(n)} natural spoken English reply "
-                        "suggestions for Me (concise, polite, technical). Return strict JSON: "
-                        '{"replies":[{"style":"concise","text":"..."},{"style":"polite","text":"..."},{"style":"technical","text":"..."}]}'
+                        f"Generate {int(n)} natural spoken English reply suggestions for Me "
+                        "(styles: concise, polite, technical). Return strict JSON."
                     ),
                 },
-                {"role": "user", "content": _turns_to_transcript(turns)},
+                {"role": "user", "content": _turns_to_monolingual(turns, "en")},
             ]
             try:
-                raw = self.llm_client.chat_text(messages, stream=False, max_tokens=320, timeout_sec=20.0)
+                raw = self._call_chat_structured(
+                    messages,
+                    response_format=_REPLIES_JSON_SCHEMA,
+                    max_tokens=180,
+                    timeout_sec=20.0,
+                )
                 parsed = _extract_json_block(raw)
                 items = (parsed or {}).get("replies") or []
                 replies = [
@@ -213,12 +351,15 @@ class MeetingCopilot:
         decisions: list[str] = []
         actions: list[str] = []
 
+        zh_lines: list[str] = []
         for seg in segments:
             who = getattr(seg, "speaker", "") or "发言"
             src = str(getattr(seg, "src", "") or "")
             tgt = str(getattr(seg, "tgt", "") or "")
             texts.extend([src, tgt])
             lines.append(f"- **[{who}]** {src} / {tgt}")
+            zh_txt = src if re.search(r"[\u4e00-\u9fff]", src) else (tgt or src)
+            zh_lines.append(f"[{who}] {zh_txt}")
             low = f"{src} {tgt}".lower()
             if any(k in low for k in ("agree", "decided", "confirm", "确认", "决定", "同意", "定下来")):
                 decisions.append(f"[{who}] {src}")
@@ -227,20 +368,21 @@ class MeetingCopilot:
 
         exec_summary = f"共记录 {len(segments)} 条双语片段。"
         used_llm = False
-        if self._can_use_llm_for_copilot() and lines:
+        if self._can_use_llm_for_copilot() and zh_lines:
             messages = [
                 {
                     "role": "system",
-                    "content": (
-                        "Produce a structured Chinese meeting summary from this bilingual transcript. "
-                        "Return strict JSON: "
-                        '{"summary":"...","decisions":["..."],"actions":["..."]}'
-                    ),
+                    "content": "请根据中文会议记录生成结构化纪要（摘要/决策/待办），严格返回 JSON。",
                 },
-                {"role": "user", "content": "\n".join(lines[-80:])},
+                {"role": "user", "content": "\n".join(zh_lines[-80:])},
             ]
             try:
-                raw = self.llm_client.chat_text(messages, stream=False, max_tokens=600, timeout_sec=35.0)
+                raw = self._call_chat_structured(
+                    messages,
+                    response_format=_POST_SUMMARY_JSON_SCHEMA,
+                    max_tokens=420,
+                    timeout_sec=35.0,
+                )
                 parsed = _extract_json_block(raw)
                 if parsed and parsed.get("summary"):
                     exec_summary = str(parsed["summary"])

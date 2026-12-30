@@ -1,10 +1,77 @@
 from __future__ import annotations
 
+import collections
 from dataclasses import dataclass
 
 import numpy as np
 
 from . import config
+
+
+def _vad_is_speech_detected(vad: object) -> bool:
+    """兼容 sherpa-onnx 方法 is_speech_detected() 与 mock 布尔属性。"""
+    attr = getattr(vad, "is_speech_detected", False)
+    return bool(attr() if callable(attr) else attr)
+
+
+class SpeechGatedAgc:
+    """轻量纯 CPU 前端：80Hz 二阶 Butterworth 高通 + SNR 门控数字 AGC2。
+
+    只放大信噪比达标的低电平语音，不抬高纯风扇底噪。
+    """
+
+    def __init__(
+        self,
+        sample_rate: int = config.SAMPLE_RATE,
+        *,
+        target_rms: float = 0.04,
+        max_gain: float = 6.0,
+        snr_ratio: float = 2.8,
+    ) -> None:
+        self.sr = int(sample_rate)
+        self.target_rms = float(target_rms)
+        self.max_gain = float(max_gain)
+        self.snr_ratio = float(snr_ratio)
+        self._noise_rms = 0.0015
+        self._gain = 1.0
+        self._sos = None
+        self._zi = None
+        try:
+            from scipy.signal import butter
+
+            self._sos = butter(2, 80.0 / (self.sr / 2.0), btype="highpass", output="sos")
+            self._zi = np.zeros((self._sos.shape[0], 2), dtype=np.float64)
+        except Exception:  # noqa: BLE001
+            self._sos = None
+            self._zi = None
+
+    def reset(self) -> None:
+        self._noise_rms = 0.0015
+        self._gain = 1.0
+        if self._sos is not None:
+            self._zi = np.zeros((self._sos.shape[0], 2), dtype=np.float64)
+
+    def process(self, win: np.ndarray) -> np.ndarray:
+        x = np.asarray(win, dtype=np.float32).reshape(-1)
+        if x.size == 0:
+            return x
+        if self._sos is not None and self._zi is not None:
+            from scipy.signal import sosfilt
+
+            xf, self._zi = sosfilt(self._sos, x.astype(np.float64), zi=self._zi)
+            x = xf.astype(np.float32)
+        rms = float(np.sqrt(np.mean(np.square(x), dtype=np.float64)))
+        if rms < self._noise_rms * 2.0:
+            self._noise_rms = 0.92 * self._noise_rms + 0.08 * rms
+            self._noise_rms = max(0.0002, min(self._noise_rms, 0.02))
+        snr_floor = max(self._noise_rms * self.snr_ratio, 0.0010)
+        if rms >= snr_floor and rms < self.target_rms:
+            desired = min(self.max_gain, self.target_rms / max(rms, 1e-6))
+        else:
+            desired = 1.0 if rms < snr_floor else min(self.max_gain, self.target_rms / max(rms, 1e-6))
+        alpha = 0.35 if desired > self._gain else 0.15
+        self._gain = (1.0 - alpha) * self._gain + alpha * desired
+        return np.clip(x * np.float32(self._gain), -0.98, 0.98).astype(np.float32)
 
 
 @dataclass
@@ -189,6 +256,11 @@ class SherpaVadEndpoint:
         self._silence_needed = self._silence_base
         self._hang_hold = False
         self._min_speech = int(float(config.MIN_SPEECH_SEC) * self.sr)
+        preroll_sec = max(0.0, float(getattr(config, "VAD_PREROLL_SEC", 0.30) or 0.0))
+        preroll_wins = max(0, int(round(preroll_sec * self.sr / max(1, window))))
+        self._preroll: collections.deque[np.ndarray] = collections.deque(maxlen=max(1, preroll_wins))
+        self._preroll_enabled = preroll_wins > 0
+        self._agc = SpeechGatedAgc(self.sr) if bool(getattr(config, "VAD_AGC_ENABLED", False)) else None
         # 实麦探针（只读；不参与切分）
         self.open_peak: float | None = None
         self.open_rms: float | None = None
@@ -212,7 +284,7 @@ class SherpaVadEndpoint:
     def in_speech(self) -> bool:
         # 优先用本侧 latch；segment pop 后 silero 标志可能滞后
         return self._speech_started or (
-            bool(self._vad.is_speech_detected) and self._utt_audio.size > 0
+            _vad_is_speech_detected(self._vad) and self._utt_audio.size > 0
         )
 
     @property
@@ -239,6 +311,9 @@ class SherpaVadEndpoint:
         self._silence_samples = 0
         self._hang_hold = False
         self._silence_needed = self._silence_base
+        self._preroll.clear()
+        if self._agc is not None:
+            self._agc.reset()
         # 保持 absolute_pos 连续
 
 
@@ -294,50 +369,59 @@ class SherpaVadEndpoint:
         while self._pending.size >= self._window:
             win = self._pending[: self._window]
             self._pending = self._pending[self._window :]
-            # 弱峰窗：只放大送进 VAD / RMS 门的副本；_utt_audio 与 dual_track.buf 仍用原窗
-            win_vad = win
-            gain_max = float(getattr(config, "VAD_WEAK_GAIN_MAX", 0.0) or 0.0)
-            peak_cap = float(getattr(config, "VAD_WEAK_GAIN_PEAK_MAX", 0.03) or 0.03)
-            if gain_max > 1.0:
-                peak = float(np.max(np.abs(win))) if win.size else 0.0
-                if 0.0 < peak < peak_cap:
-                    rms0 = float(np.sqrt(np.mean(np.square(win), dtype=np.float64)))
-                    target = float(
-                        getattr(
-                            config,
-                            "VAD_SPEECH_RMS_MIN",
-                            getattr(config, "VAD_ENERGY_THRESHOLD", 0.015),
+            agc_active = self._agc is not None
+            win_proc = self._agc.process(win) if self._agc is not None else win
+            # 弱峰窗：未启用 AGC2 时保留旧弱信号放大实验开关（仅送 VAD/RMS 门）
+            win_vad = win_proc
+            if not agc_active:
+                gain_max = float(getattr(config, "VAD_WEAK_GAIN_MAX", 0.0) or 0.0)
+                peak_cap = float(getattr(config, "VAD_WEAK_GAIN_PEAK_MAX", 0.03) or 0.03)
+                if gain_max > 1.0:
+                    peak = float(np.max(np.abs(win))) if win.size else 0.0
+                    if 0.0 < peak < peak_cap:
+                        rms0 = float(np.sqrt(np.mean(np.square(win), dtype=np.float64)))
+                        target = float(
+                            getattr(
+                                config,
+                                "VAD_SPEECH_RMS_MIN",
+                                getattr(config, "VAD_ENERGY_THRESHOLD", 0.015),
+                            )
                         )
-                    )
-                    if rms0 > 1e-6 and rms0 < target:
-                        g = min(gain_max, target / rms0)
-                        win_vad = np.clip(win * np.float32(g), -1.0, 1.0)
+                        if rms0 > 1e-6 and rms0 < target:
+                            g = min(gain_max, target / rms0)
+                            win_vad = np.clip(win * np.float32(g), -1.0, 1.0)
             self._vad.accept_waveform(win_vad.tolist())
-            if self._vad.is_speech_detected:
-                # 软能量门：拒绝近静音/风扇底噪误开说（用与 VAD 相同的增益窗）
-                rms = float(np.sqrt(np.mean(np.square(win_vad), dtype=np.float64)))
-                energy_floor = float(
-                    getattr(
-                        config,
-                        "VAD_SPEECH_RMS_MIN",
-                        getattr(config, "VAD_ENERGY_THRESHOLD", 0.015),
-                    )
+            detected = _vad_is_speech_detected(self._vad)
+            # 软能量门：拒绝近静音/风扇底噪误开说（用与 VAD 相同的处理窗）
+            rms = float(np.sqrt(np.mean(np.square(win_vad), dtype=np.float64)))
+            energy_floor = float(
+                getattr(
+                    config,
+                    "VAD_SPEECH_RMS_MIN",
+                    getattr(config, "VAD_ENERGY_THRESHOLD", 0.015),
                 )
-                allow = self._speech_started or rms >= energy_floor
-
-                if allow:
-                    self._silence_samples = 0
-                    if not self._speech_started:
-                        self._speech_started = True
+            )
+            if agc_active:
+                energy_floor = min(energy_floor, 0.012)
+            # 当 AGC2 已将低电平人声抬升至能量门上方时，配合神经 VAD 判定
+            if detected and (self._speech_started or rms >= energy_floor):
+                self._silence_samples = 0
+                if not self._speech_started:
+                    self._speech_started = True
+                    pre_chunks = list(self._preroll) if self._preroll_enabled else []
+                    self._preroll.clear()
+                    if pre_chunks:
+                        pre_audio = np.concatenate(pre_chunks)
+                        self._utt_start = max(0, self._absolute_pos - int(pre_audio.size))
+                        self._utt_audio = pre_audio
+                    else:
                         self._utt_start = self._absolute_pos
                         self._utt_audio = np.zeros(0, dtype=np.float32)
-                        self._note_open(win)  # 原始窗，非 win_vad
-                    self._utt_audio = np.concatenate([self._utt_audio, win])
+                    self._note_open(win)  # 原始窗，非 win_vad
+                self._utt_audio = np.concatenate([self._utt_audio, win_proc])
             elif self._speech_started:
-                # VAD 常在不 pop segment 时停止标语音 —
-                # 自行累计尾静音并强制 endpoint。
-                # 注：若 is_speech_detected 被当 bool 用而恒真，本分支不进（探针计数为证）。
-                self._utt_audio = np.concatenate([self._utt_audio, win])
+                # 神经 VAD 已落回静音 → 自行累计尾静音并在达到 _silence_needed 时强制 endpoint。
+                self._utt_audio = np.concatenate([self._utt_audio, win_proc])
                 self._silence_samples += int(win.size)
                 if self._silence_samples >= self._silence_needed:
                     forced = self._emit_utt(self._utt_audio)
@@ -345,6 +429,8 @@ class SherpaVadEndpoint:
                         self.last_emit_path = "silence_forced"
                         self.emit_silence_forced_count += 1
                         out = forced
+            elif self._preroll_enabled:
+                self._preroll.append(win_proc.copy())
             self._absolute_pos += win.size
 
             while not self._vad.empty():

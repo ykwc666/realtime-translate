@@ -336,7 +336,14 @@ def run_e2e() -> dict[str, Any]:
         translator = Translator(engine="hybrid", memory=memory, glossary=glossary)
         translator.warmup_llm()
         copilot_llm = create_copilot_llm_translator()
-        copilot = MeetingCopilot(memory, glossary, llm_client=copilot_llm)
+        from app.dual_track import get_refine_scheduler
+
+        copilot = MeetingCopilot(
+            memory,
+            glossary,
+            llm_client=copilot_llm,
+            pause_refine_cb=get_refine_scheduler(translator).set_paused,
+        )
         httpd, _ = serve_in_thread(
             "127.0.0.1",
             0,

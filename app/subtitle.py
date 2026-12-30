@@ -118,7 +118,12 @@ class SubtitleWriter:
         self.fsync = bool(fsync)
         if self.write_disk:
             self.path.parent.mkdir(parents=True, exist_ok=True)
-        self._q: queue.Queue[tuple | None] = queue.Queue(maxsize=_QUEUE_MAX)
+        self._ctrl_q: queue.Queue[tuple | None] = queue.Queue()
+        self._vol_lock = threading.Lock()
+        self._vol_speaking: dict[str, tuple] = {}
+        self._vol_draft: dict[str, tuple] = {}
+        self._vol_refine: dict[tuple[str, int], tuple] = {}
+        self._wake = threading.Event()
         self._last: dict[str, Any] | None = None
         self._history: list[dict[str, Any]] = []
         self._full_history: list[dict[str, Any]] = []
@@ -170,16 +175,29 @@ class SubtitleWriter:
         )
 
     def _offer(self, item: tuple | None) -> None:
-        """有界队列：满则丢最旧再塞。"""
-        while True:
-            try:
-                self._q.put_nowait(item)
-                return
-            except queue.Full:
-                try:
-                    self._q.get_nowait()
-                except queue.Empty:
+        """无损控制队列 + 高频易失态按槽位合并（终句/就绪永不被流式 token 挤丢）。"""
+        if item is None:
+            self._ctrl_q.put(None)
+            self._wake.set()
+            return
+        kind = item[0]
+        if kind in ("idle", "ready", "final_ch"):
+            self._ctrl_q.put(item)
+            self._wake.set()
+            return
+        with self._vol_lock:
+            if kind == "speaking_ch":
+                self._vol_speaking[str(item[1])] = item
+            elif kind == "draft_ch":
+                self._vol_draft[str(item[1])] = item
+            elif kind == "refine_ch":
+                key = (str(item[2]), int(item[1]))
+                prev = self._vol_refine.get(key)
+                # Sticky done=True：防止迟到的 done=False 覆盖已定稿的 done=True
+                if prev is not None and bool(prev[6]) and not bool(item[6]):
                     return
+                self._vol_refine[key] = item
+        self._wake.set()
 
     def speaking(self, partial_zh: str) -> None:
         self.speaking_channel("me", partial_zh, src_lang="zh")
@@ -328,180 +346,213 @@ class SubtitleWriter:
         )
         self._publish_state(st)
 
+    def _next_items(self) -> list[tuple | None]:
+        """FIFO 取出全部无损控制项，再取出合并后的高频易失项。"""
+        batch: list[tuple | None] = []
+        while True:
+            try:
+                batch.append(self._ctrl_q.get_nowait())
+            except queue.Empty:
+                break
+        with self._vol_lock:
+            if self._vol_speaking:
+                batch.extend(self._vol_speaking.values())
+                self._vol_speaking.clear()
+            if self._vol_draft:
+                batch.extend(self._vol_draft.values())
+                self._vol_draft.clear()
+            if self._vol_refine:
+                batch.extend(self._vol_refine.values())
+                self._vol_refine.clear()
+        return batch
+
     def _run(self) -> None:
         idle_deadline: float | None = None
         cur_state = "idle"
-        while True:
-            timeout: float | None = None
-            if idle_deadline is not None:
-                timeout = max(0.0, idle_deadline - time.time())
-            try:
-                if timeout is None:
-                    item = self._q.get()
-                else:
-                    item = self._q.get(timeout=timeout)
-            except queue.Empty:
-                cur_state = "idle"
-                self._emit_idle(time.time())
-                idle_deadline = None
-                continue
+        stopped = False
+        while not stopped:
+            batch = self._next_items()
+            if not batch:
+                timeout: float | None = None
+                if idle_deadline is not None:
+                    timeout = max(0.0, idle_deadline - time.time())
+                signaled = self._wake.wait(timeout=timeout)
+                self._wake.clear()
+                if not signaled and idle_deadline is not None and time.time() >= idle_deadline:
+                    cur_state = "idle"
+                    self._emit_idle(time.time())
+                    idle_deadline = None
+                    continue
+                batch = self._next_items()
+                if not batch:
+                    continue
+            else:
+                self._wake.clear()
 
-            if item is None:
-                break
+            for item in batch:
+                if item is None:
+                    stopped = True
+                    break
+                cur_state, idle_deadline = self._apply_item(item, cur_state, idle_deadline)
 
-            kind = item[0]
-            if kind == "idle":
-                idle_deadline = None
-                cur_state = "idle"
-                self._emit_idle(float(item[1]))
-            elif kind == "ready":
-                _comp, _st, ts = item[1], item[2], float(item[3])
-                self._ready[_comp] = _st
+    def _apply_item(
+        self,
+        item: tuple,
+        cur_state: str,
+        idle_deadline: float | None,
+    ) -> tuple[str, float | None]:
+        kind = item[0]
+        if kind == "idle":
+            idle_deadline = None
+            cur_state = "idle"
+            self._emit_idle(float(item[1]))
+        elif kind == "ready":
+            _comp, _st, ts = item[1], item[2], float(item[3])
+            self._ready[_comp] = _st
+            st = SubtitleState(
+                ts=ts,
+                state=cur_state,
+                partial_zh=self._active_partial_text() if cur_state == "speaking" else "",
+                last=self._last,
+                history=list(self._history),
+                partials={k: dict(v) for k, v in self._partials.items()},
+                ready=dict(self._ready),
+            )
+            self._publish_state(st)
+        elif kind == "speaking_ch":
+            ch, text, src_lang, draft_tgt, ts = item[1], item[2], item[3], item[4], float(item[5])
+            idle_deadline = None
+            cur_state = "speaking"
+            prev = self._partials.get(ch) or {}
+            kept_draft = draft_tgt if draft_tgt else (prev.get("draft_tgt") or "")
+            self._partials[ch] = {
+                "text": text,
+                "src_lang": src_lang,
+                "draft_tgt": kept_draft,
+            }
+            st = SubtitleState(
+                ts=ts,
+                state="speaking",
+                partial_zh=self._active_partial_text(),
+                last=self._last,
+                history=list(self._history),
+                partials={k: dict(v) for k, v in self._partials.items()},
+                ready=dict(self._ready),
+            )
+            self._publish_state(st)
+        elif kind == "draft_ch":
+            ch, src, draft_tgt, src_lang, ts = item[1], item[2], item[3], item[4], float(item[5])
+            cur = self._partials.get(ch) or {"text": src, "src_lang": src_lang, "draft_tgt": ""}
+            if not cur.get("text"):
+                cur["text"] = src
+            cur["draft_tgt"] = draft_tgt
+            cur["src_lang"] = src_lang
+            self._partials[ch] = cur
+            cur_state = "speaking"
+            st = SubtitleState(
+                ts=ts,
+                state="speaking",
+                partial_zh=self._active_partial_text(),
+                last=self._last,
+                history=list(self._history),
+                partials={k: dict(v) for k, v in self._partials.items()},
+                ready=dict(self._ready),
+            )
+            self._publish_state(st)
+        elif kind == "final_ch":
+            ch, src, tgt, src_lang, tgt_lang, ts = (
+                item[1],
+                item[2],
+                item[3],
+                item[4],
+                item[5],
+                float(item[6]),
+            )
+            utt_id = int(item[7]) if len(item) > 7 else 0
+            provisional = bool(item[8]) if len(item) > 8 else False
+            self._t_seq += 1
+            ts = ts + self._t_seq * 1e-6
+            zh, en, s_lang, t_lang = _normalize_bilingual(src, tgt, src_lang, tgt_lang)
+            entry = {
+                "zh": zh,
+                "en": en,
+                "t": ts,
+                "channel": ch,
+                "src": src,
+                "tgt": tgt,
+                "src_lang": s_lang,
+                "tgt_lang": t_lang,
+            }
+            if utt_id:
+                entry["utt_id"] = utt_id
+            if provisional:
+                entry["provisional"] = True
+            self._partials.pop(ch, None)
+            self._last = entry
+            self._history = [entry, *self._history][:_HISTORY_DISK_MAX]
+            with self._snap_lock:
+                self._full_history.append(dict(entry))
+                if len(self._full_history) > _SESSION_HISTORY_MAX:
+                    self._full_history = self._full_history[-_SESSION_HISTORY_MAX:]
+            cur_state = "final"
+            st = SubtitleState(
+                ts=ts,
+                state="final",
+                partial_zh="",
+                last=self._last,
+                history=list(self._history[:_HISTORY_MAX]),
+                partials={k: dict(v) for k, v in self._partials.items()},
+                ready=dict(self._ready),
+            )
+            self._publish_state(st)
+            idle_deadline = time.time() + _IDLE_GAP_SEC
+        elif kind == "refine_ch":
+            utt_id, ch, new_tgt, src_lang, tgt_lang, done, ts = (
+                int(item[1]),
+                item[2],
+                item[3],
+                item[4],
+                item[5],
+                bool(item[6]),
+                float(item[7]),
+            )
+            updated = False
+
+            def _patch_entry(e: dict[str, Any]) -> None:
+                src_e = str(e.get("src") or "")
+                zh, en, s_lang, t_lang = _normalize_bilingual(src_e, new_tgt, src_lang, tgt_lang)
+                e["tgt"] = new_tgt
+                e["zh"] = zh
+                e["en"] = en
+                e["src_lang"] = s_lang
+                e["tgt_lang"] = t_lang
+                e["provisional"] = not done
+
+            for e in self._history:
+                if e.get("utt_id") == utt_id and e.get("channel") == ch:
+                    _patch_entry(e)
+                    updated = True
+                    break
+            if self._last is not None and self._last.get("utt_id") == utt_id and self._last.get("channel") == ch:
+                _patch_entry(self._last)
+                updated = True
+            with self._snap_lock:
+                for e in reversed(self._full_history):
+                    if e.get("utt_id") == utt_id and e.get("channel") == ch:
+                        _patch_entry(e)
+                        break
+            if updated:
                 st = SubtitleState(
                     ts=ts,
                     state=cur_state,
                     partial_zh=self._active_partial_text() if cur_state == "speaking" else "",
-                    last=self._last,
-                    history=list(self._history),
-                    partials={k: dict(v) for k, v in self._partials.items()},
-                    ready=dict(self._ready),
-                )
-                self._publish_state(st)
-            elif kind == "speaking_ch":
-                ch, text, src_lang, draft_tgt, ts = item[1], item[2], item[3], item[4], float(item[5])
-                idle_deadline = None
-                cur_state = "speaking"
-                prev = self._partials.get(ch) or {}
-                kept_draft = draft_tgt if draft_tgt else (prev.get("draft_tgt") or "")
-                self._partials[ch] = {
-                    "text": text,
-                    "src_lang": src_lang,
-                    "draft_tgt": kept_draft,
-                }
-                st = SubtitleState(
-                    ts=ts,
-                    state="speaking",
-                    partial_zh=self._active_partial_text(),
-                    last=self._last,
-                    history=list(self._history),
-                    partials={k: dict(v) for k, v in self._partials.items()},
-                    ready=dict(self._ready),
-                )
-                self._publish_state(st)
-            elif kind == "draft_ch":
-                ch, src, draft_tgt, src_lang, ts = item[1], item[2], item[3], item[4], float(item[5])
-                cur = self._partials.get(ch) or {"text": src, "src_lang": src_lang, "draft_tgt": ""}
-                if not cur.get("text"):
-                    cur["text"] = src
-                cur["draft_tgt"] = draft_tgt
-                cur["src_lang"] = src_lang
-                self._partials[ch] = cur
-                cur_state = "speaking"
-                st = SubtitleState(
-                    ts=ts,
-                    state="speaking",
-                    partial_zh=self._active_partial_text(),
-                    last=self._last,
-                    history=list(self._history),
-                    partials={k: dict(v) for k, v in self._partials.items()},
-                    ready=dict(self._ready),
-                )
-                self._publish_state(st)
-            elif kind == "final_ch":
-                ch, src, tgt, src_lang, tgt_lang, ts = (
-                    item[1],
-                    item[2],
-                    item[3],
-                    item[4],
-                    item[5],
-                    float(item[6]),
-                )
-                utt_id = int(item[7]) if len(item) > 7 else 0
-                provisional = bool(item[8]) if len(item) > 8 else False
-                self._t_seq += 1
-                ts = ts + self._t_seq * 1e-6
-                zh, en, s_lang, t_lang = _normalize_bilingual(src, tgt, src_lang, tgt_lang)
-                entry = {
-                    "zh": zh,
-                    "en": en,
-                    "t": ts,
-                    "channel": ch,
-                    "src": src,
-                    "tgt": tgt,
-                    "src_lang": s_lang,
-                    "tgt_lang": t_lang,
-                }
-                if utt_id:
-                    entry["utt_id"] = utt_id
-                if provisional:
-                    entry["provisional"] = True
-                self._partials.pop(ch, None)
-                self._last = entry
-                self._history = [entry, *self._history][:_HISTORY_DISK_MAX]
-                with self._snap_lock:
-                    self._full_history.append(dict(entry))
-                    if len(self._full_history) > _SESSION_HISTORY_MAX:
-                        self._full_history = self._full_history[-_SESSION_HISTORY_MAX:]
-                cur_state = "final"
-                st = SubtitleState(
-                    ts=ts,
-                    state="final",
-                    partial_zh="",
                     last=self._last,
                     history=list(self._history[:_HISTORY_MAX]),
                     partials={k: dict(v) for k, v in self._partials.items()},
                     ready=dict(self._ready),
                 )
                 self._publish_state(st)
-                idle_deadline = time.time() + _IDLE_GAP_SEC
-            elif kind == "refine_ch":
-                utt_id, ch, new_tgt, src_lang, tgt_lang, done, ts = (
-                    int(item[1]),
-                    item[2],
-                    item[3],
-                    item[4],
-                    item[5],
-                    bool(item[6]),
-                    float(item[7]),
-                )
-                updated = False
-
-                def _patch_entry(e: dict[str, Any]) -> None:
-                    src_e = str(e.get("src") or "")
-                    zh, en, s_lang, t_lang = _normalize_bilingual(src_e, new_tgt, src_lang, tgt_lang)
-                    e["tgt"] = new_tgt
-                    e["zh"] = zh
-                    e["en"] = en
-                    e["src_lang"] = s_lang
-                    e["tgt_lang"] = t_lang
-                    e["provisional"] = not done
-
-                for e in self._history:
-                    if e.get("utt_id") == utt_id and e.get("channel") == ch:
-                        _patch_entry(e)
-                        updated = True
-                        break
-                if self._last is not None and self._last.get("utt_id") == utt_id and self._last.get("channel") == ch:
-                    _patch_entry(self._last)
-                    updated = True
-                with self._snap_lock:
-                    for e in reversed(self._full_history):
-                        if e.get("utt_id") == utt_id and e.get("channel") == ch:
-                            _patch_entry(e)
-                            break
-                if updated:
-                    st = SubtitleState(
-                        ts=ts,
-                        state=cur_state,
-                        partial_zh=self._active_partial_text() if cur_state == "speaking" else "",
-                        last=self._last,
-                        history=list(self._history[:_HISTORY_MAX]),
-                        partials={k: dict(v) for k, v in self._partials.items()},
-                        ready=dict(self._ready),
-                    )
-                    self._publish_state(st)
-            else:
-                continue
+        return cur_state, idle_deadline
 
     def _atomic_write(self, raw: str) -> None:
         tmp = self.path.with_suffix(self.path.suffix + ".tmp")

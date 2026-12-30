@@ -257,16 +257,22 @@ def test_async_hybrid_multi_clause_joins_all_refined_clauses(tmp_path: Path, mon
     mapping = {
         "我们要先确认接口延迟。": ("draft1", "First sentence refined."),
         "然后再看并发吞吐量。": ("draft2", "Second sentence refined."),
+        "我们要先确认接口延迟。然后再看并发吞吐量。": (
+            "draft1 draft2",
+            "First sentence refined. Second sentence refined.",
+        ),
     }
+    llm_calls: list[str] = []
     tr = Translator.__new__(Translator)
     tr.engine = "hybrid"
     tr.memory = None
     tr.glossary = None
     tr._translate_ct2_or_tf = lambda txt, s, t: (mapping[txt][0], mapping[txt][0], False)
     tr.refine_with_llm = lambda txt, s, t, channel="me", on_token=None: (
+        llm_calls.append(txt),
         on_token(mapping[txt][1]) if on_token else None,
         mapping[txt][1],
-    )[1]
+    )[2]
 
     eng, sw, _bus = _make_hybrid_test_engine(tmp_path, tr, force_src_lang="zh")
     try:
@@ -290,6 +296,7 @@ def test_async_hybrid_multi_clause_joins_all_refined_clauses(tmp_path: Path, mon
             time.sleep(0.01)
         assert entry.get("tgt") == expected
         assert entry.get("provisional") is False
+        assert llm_calls == [full_src]  # 整句合并单次 LLM 精修，不再 2x 重复 prefill
     finally:
         sw.close()
 

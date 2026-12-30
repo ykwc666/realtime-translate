@@ -88,7 +88,8 @@ class TtsPlayer:
         self._voice_lock = threading.Lock()  # _load / 后台预载 互斥
         self._warmed = False
         self._preload_thread: threading.Thread | None = None
-        self._io_lock = threading.Lock()  # duplex：mic+环回共用同一播放器
+        self._io_lock = threading.RLock()  # duplex：mic+环回共用同一播放器（可重入）
+        self._active_owner: str | None = None
         self._stop = threading.Event()
         self._gen = 0  # stop/invalidate 时递增以丢弃过期 PCM
         self.output_device = self._resolve_device(output_device)
@@ -134,11 +135,41 @@ class TtsPlayer:
                         f"缺少 Piper 音色: {model}\n请运行: python scripts/download_piper_voices.py"
                     )
                 cfg = Path(str(model) + ".json")
-                self._voices[lang] = PiperVoice.load(
-                    str(model),
-                    config_path=str(cfg) if cfg.exists() else None,
-                    use_cuda=False,
-                )
+                cfg_path = str(cfg) if cfg.exists() else None
+                threads = max(1, int(getattr(config, "TTS_THREADS", 2) or 2))
+                voice_obj: PiperVoice | None = None
+                try:
+                    import json as _json
+
+                    import onnxruntime as _ort
+                    from piper.config import PiperConfig
+                    from piper.voice import ESPEAK_DATA_DIR
+
+                    if cfg_path is not None:
+                        with open(cfg_path, "r", encoding="utf-8") as cf:
+                            cfg_dict = _json.load(cf)
+                        so = _ort.SessionOptions()
+                        so.intra_op_num_threads = threads
+                        so.inter_op_num_threads = 1
+                        sess = _ort.InferenceSession(
+                            str(model),
+                            sess_options=so,
+                            providers=["CPUExecutionProvider"],
+                        )
+                        voice_obj = PiperVoice(
+                            config=PiperConfig.from_dict(cfg_dict),
+                            session=sess,
+                            espeak_data_dir=Path(ESPEAK_DATA_DIR),
+                        )
+                except Exception:  # noqa: BLE001
+                    voice_obj = None
+                if voice_obj is None:
+                    voice_obj = PiperVoice.load(
+                        str(model),
+                        config_path=cfg_path,
+                        use_cuda=False,
+                    )
+                self._voices[lang] = voice_obj
             name = (
                 config.PIPER_VOICE_ZH.name
                 if lang == "zh"
@@ -296,8 +327,13 @@ class TtsPlayer:
     def _persist_put(self, pcm: np.ndarray | None) -> None:
         self._persist_q.put((self._gen, pcm))
 
-    def stop(self) -> None:
-        """中止当前播放；持久路径从不调用全局 sd.stop()。"""
+    def set_active_owner(self, owner: str | None) -> None:
+        self._active_owner = owner
+
+    def stop(self, owner: str | None = None) -> None:
+        """中止当前播放；指定 owner 时仅中止同通道播放，防止双工跨通道互杀。"""
+        if owner is not None and self._active_owner is not None and self._active_owner != owner:
+            return
         t0 = time.perf_counter()
         self._stop.set()
         self._gen += 1
@@ -622,22 +658,23 @@ class TtsPlayer:
         """可中断播放；返回实际 callback 播放秒数。"""
         if audio.size == 0:
             return 0.0
-        t0 = speak_t0 if speak_t0 is not None else time.perf_counter()
-        if bool(getattr(config, "TTS_PERSISTENT_OUTPUT", False)):
-            timing = self._play_persistent(
-                audio,
-                sample_rate,
-                speak_t0=t0,
-                first_pcm_ready_t=first_pcm_ready_t,
-            )
-        else:
-            timing = self._play_oneshot_stream(
-                audio,
-                sample_rate,
-                speak_t0=t0,
-                first_pcm_ready_t=first_pcm_ready_t,
-            )
-        return timing.actual_callback_play_sec or timing.expected_play_sec
+        with self._io_lock:
+            t0 = speak_t0 if speak_t0 is not None else time.perf_counter()
+            if bool(getattr(config, "TTS_PERSISTENT_OUTPUT", False)):
+                timing = self._play_persistent(
+                    audio,
+                    sample_rate,
+                    speak_t0=t0,
+                    first_pcm_ready_t=first_pcm_ready_t,
+                )
+            else:
+                timing = self._play_oneshot_stream(
+                    audio,
+                    sample_rate,
+                    speak_t0=t0,
+                    first_pcm_ready_t=first_pcm_ready_t,
+                )
+            return timing.actual_callback_play_sec or timing.expected_play_sec
 
     def play_file(self, path: Path) -> float:
         data, sr = sf.read(str(path), dtype="float32", always_2d=False)
