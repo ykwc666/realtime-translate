@@ -18,6 +18,7 @@ from enum import Enum
 
 from . import config
 from .mt_policy import is_weekday_incomplete
+from .semantic_endpoint import SemanticTurnDetector
 
 
 
@@ -39,8 +40,21 @@ class ArbiterDecision:
 class EndpointArbiter:
     """每句状态机；新 utt 时须 reset()。"""
 
-    def __init__(self) -> None:
+    def __init__(self, turn_detector: SemanticTurnDetector | None = None) -> None:
+        self._turn_detector = turn_detector or SemanticTurnDetector()
         self.reset()
+
+    def _is_incomplete(self, text: str) -> tuple[bool, float, str]:
+        """返回 (是否未完, 建议等待窗口秒数, 原因)。"""
+        if bool(getattr(config, "ENDPOINT_SEMANTIC_ENABLED", False)):
+            ass = self._turn_detector.assess(text)
+            if ass.state == "incomplete":
+                return True, float(ass.recommended_silence_sec), ass.reason
+            return False, float(ass.recommended_silence_sec), ass.reason
+        if is_weekday_incomplete(text):
+            win = float(getattr(config, "ENDPOINT_COMPLETION_WINDOW_SEC", 0.85))
+            return True, win, "weekday_incomplete"
+        return False, 0.0, "cut_now"
 
     def reset(self) -> None:
         self._candidate = False
@@ -93,24 +107,24 @@ class EndpointArbiter:
 
         # 补全窗
         if now < self._completion_deadline:
-            if not is_weekday_incomplete(self._last_text):
+            incomplete, _win, _reason = self._is_incomplete(self._last_text)
+            if not incomplete:
                 return self._cut(forced=False, reason="resolved")
             return ArbiterDecision(ArbiterAction.WAIT_COMPLETION, reason="completion_window")
         return self._cut(forced=True, reason="completion_timeout")
 
     def _judge_text(self, text: str, now: float) -> ArbiterDecision:
         self._wait_seq = None
-        # 仅白名单开补全窗口；其余立即收句
-        if is_weekday_incomplete(text):
+        incomplete, win, reason = self._is_incomplete(text)
+        if incomplete:
             max_rounds = int(getattr(config, "ENDPOINT_COMPLETION_MAX_ROUNDS", 2))
             if self._completion_rounds >= max_rounds:
                 return self._cut(forced=True, reason="completion_exhausted")
-            win = float(getattr(config, "ENDPOINT_COMPLETION_WINDOW_SEC", 0.85))
             self._completion_deadline = now + max(0.05, win)
             self._completion_rounds += 1
             return ArbiterDecision(
                 ArbiterAction.WAIT_COMPLETION,
-                reason=f"weekday_incomplete_r{self._completion_rounds}",
+                reason=f"{reason}_r{self._completion_rounds}",
             )
         return self._cut(forced=False, reason="cut_now")
 

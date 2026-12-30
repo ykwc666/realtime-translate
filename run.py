@@ -117,6 +117,16 @@ def main(argv: list[str] | None = None) -> int:
         default="",
         help="自定义动态术语表 JSON 路径（默认 data/glossary.json）",
     )
+    parser.add_argument(
+        "--semantic-turn",
+        action="store_true",
+        help="启用语义完整性端点检测（完整句 0.25s 快切，未完句防误切）",
+    )
+    parser.add_argument(
+        "--no-stream-draft-mt",
+        action="store_true",
+        help="禁用说话中途的浅灰流式草稿译文",
+    )
     args = parser.parse_args(argv)
 
     if args.preset.strip():
@@ -135,6 +145,14 @@ def main(argv: list[str] | None = None) -> int:
         from app import config as _cfg
 
         _cfg.GLOSSARY_PATH = _Path(args.glossary.strip())
+    if args.semantic_turn:
+        from app import config as _cfg
+
+        _cfg.ENDPOINT_SEMANTIC_ENABLED = True
+    if args.no_stream_draft_mt:
+        from app import config as _cfg
+
+        _cfg.STREAM_DRAFT_MT_ENABLED = False
 
     if args.list_loopback:
         from app.audio_io import list_loopback_devices

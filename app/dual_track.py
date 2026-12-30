@@ -140,6 +140,7 @@ class DualTrackEngine:
         self.subtitle_writer = None
         self.event_bus = None
         self.channel = "peer" if self.label == "loopback" else "me"
+        self._draft_mt = None
         self.endpoint = create_endpoint()
         tag = f" {self.label}" if self.label else ""
         print(f"[vad{tag}] backend={vad_backend_label(self.endpoint)}")
@@ -374,6 +375,9 @@ class DualTrackEngine:
         self._probe_cut_reason: str | None = None
         self.arbiter.reset()
         self._probe_reset()
+        draft = getattr(self, "_draft_mt", None)
+        if draft is not None:
+            draft.reset(self._utt_id)
 
     def _capture_open_probe(self) -> None:
         """从 endpoint 抄开说窗指标（只读）。"""
@@ -859,6 +863,21 @@ class DualTrackEngine:
                     from .event_bus import PartialEvent
 
                     bus.publish(PartialEvent(channel=ch, text=text, src_lang=src_lang_p))
+                if (
+                    bool(getattr(config, "STREAM_DRAFT_MT_ENABLED", True))
+                    and (sw is not None or bus is not None)
+                    and isinstance(self.translator, Translator)
+                ):
+                    draft = getattr(self, "_draft_mt", None)
+                    if draft is None and bus is not None:
+                        from .stream_mt import StreamingDraftTranslator
+
+                        draft = StreamingDraftTranslator(
+                            self.translator, event_bus=bus, channel=ch
+                        )
+                        self._draft_mt = draft
+                    if draft is not None:
+                        draft.offer(text, src_lang=src_lang_p, utt_id=self._utt_id)
                 if has_repeated_span(text):
                     self._loop_hits = int(getattr(self, "_loop_hits", 0) or 0) + 1
                 else:
@@ -1485,7 +1504,38 @@ class DualTrackEngine:
                     return out
 
         if seg is None:
-            return None
+            # 语义快切：当 ENDPOINT_SEMANTIC_ENABLED=True 且当前 partial 高置信完整时，
+            # 允许在 0.25s 静音时提前触发仲裁收句（不等到默认 0.45s）。
+            if (
+                bool(getattr(config, "ENDPOINT_SEMANTIC_ENABLED", False))
+                and self.in_speech
+                and not self._holding_cut
+                and self._cut_ready is None
+                and self.buf.size > 0
+                and (self._last_partial_text or "").strip()
+            ):
+                fast_sil = float(getattr(config, "ENDPOINT_FAST_SILENCE_SEC", 0.25))
+                sil_now = self._trailing_silence_sec()
+                if sil_now >= fast_sil:
+                    td = getattr(self.arbiter, "_turn_detector", None)
+                    if td is not None and td.assess(self._last_partial_text).state == "complete":
+                        audio_fast = self.buf.asarray()
+                        if audio_fast.size >= int(
+                            float(getattr(config, "MIN_SPEECH_SEC", 0.55))
+                            * config.SAMPLE_RATE
+                        ):
+                            seg = SpeechSegment(
+                                audio=audio_fast,
+                                start_sample=0,
+                                end_sample=int(audio_fast.size),
+                            )
+                            self._probe_cut_reason = "semantic_fast_cut"
+                            print(
+                                f"--- 语义快切 (sil={sil_now:.2f}s >= {fast_sil:.2f}s) ---"
+                            )
+                            self.endpoint.reset()
+            if seg is None:
+                return None
 
         # 短/弱片段：VAD 可能在 engine.in_speech 前 emit segment。
         # 在仲裁 hold 前先 _begin_utt（从 seg 播种 buf），避免

@@ -152,6 +152,14 @@ ENDPOINT_EARLY_CUT_PROBE = False
 ENDPOINT_COMPLETION_WINDOW_SEC = 0.85
 # A/B（synth dualsim）：1 与 2 得分相同 → 选 1，缩短真停在「星期」时的最坏等待
 ENDPOINT_COMPLETION_MAX_ROUNDS = 1
+# 语义完整性端点检测（默认关保持 V2 冻结口径；preset / --semantic-turn 开启）
+ENDPOINT_SEMANTIC_ENABLED = False
+ENDPOINT_FAST_SILENCE_SEC = 0.25
+# 视觉流式草稿译文（只更新字幕草稿，绝不触发 TTS / 不改 final 指标）
+STREAM_DRAFT_MT_ENABLED = True
+STREAM_MT_MIN_INTERVAL_SEC = 0.9
+STREAM_MT_MIN_CHARS = 4
+STREAM_MT_MIN_DELTA_CHARS = 2
 # Arbiter hold 墙上超时（秒）：无新文本变化则强制 CUT。0=关。
 # 防短/弱信号「VAD 已弹出但 engine 未 in_speech」后 hold 被 _begin_utt 清掉，或快进 wav 时 sync 窗饿死。
 ENDPOINT_HOLD_TIMEOUT_SEC = 3.0
