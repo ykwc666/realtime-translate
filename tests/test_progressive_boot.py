@@ -33,7 +33,7 @@ class _FakeAsr:
 
 
 class _FakeTranslator:
-    def __init__(self, *, lazy_init: bool = False) -> None:
+    def __init__(self, *, lazy_init: bool = False, **_k) -> None:
         self.lazy_init = lazy_init
         self._done = threading.Event()
         if not lazy_init:
@@ -76,6 +76,7 @@ def test_progressive_boot_nonblocking_and_parallel(monkeypatch) -> None:
     monkeypatch.setattr(pipe_mod, "StreamingAsr", _FakeAsr)
     monkeypatch.setattr(pipe_mod, "Translator", _FakeTranslator)
     monkeypatch.setattr(pipe_mod, "TtsPlayer", _FakeTts)
+    monkeypatch.setattr(pipe_mod.config, "ASR_PUNCT_DISPLAY", False)
 
     bus = EventBus()
     events: list[ReadyStatusEvent] = []

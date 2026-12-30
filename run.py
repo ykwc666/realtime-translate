@@ -105,6 +105,18 @@ def main(argv: list[str] | None = None) -> int:
         action="store_true",
         help="禁用渐进并行启动（恢复串行加载全部模型后才返回）",
     )
+    parser.add_argument(
+        "--mt-engine",
+        choices=["ct2", "llm", "hybrid"],
+        default="",
+        help="翻译引擎: ct2=本地离线(默认), llm=上下文LLM(超时回退ct2), hybrid=ct2初稿+LLM精修",
+    )
+    parser.add_argument(
+        "--glossary",
+        type=str,
+        default="",
+        help="自定义动态术语表 JSON 路径（默认 data/glossary.json）",
+    )
     args = parser.parse_args(argv)
 
     if args.preset.strip():
@@ -113,6 +125,16 @@ def main(argv: list[str] | None = None) -> int:
         preset_cfg = PipelineConfig.from_yaml(args.preset.strip())
         preset_cfg.apply_to_config()
         print(f"[preset] 已加载场景预设: {args.preset.strip()}", flush=True)
+    if args.mt_engine:
+        from app import config as _cfg
+
+        _cfg.MT_ENGINE = args.mt_engine
+    if args.glossary.strip():
+        from pathlib import Path as _Path
+
+        from app import config as _cfg
+
+        _cfg.GLOSSARY_PATH = _Path(args.glossary.strip())
 
     if args.list_loopback:
         from app.audio_io import list_loopback_devices
@@ -174,9 +196,14 @@ def main(argv: list[str] | None = None) -> int:
     if args.subtitle_serve:
         args.subtitle = True
 
+    from app import config as _cfg
+    from app.context_memory import DialogueMemory
     from app.event_bus import EventBus
+    from app.glossary import GlossaryStore
 
     event_bus = EventBus()
+    memory = DialogueMemory(max_turns=int(getattr(_cfg, "MT_CONTEXT_TURNS", 5)))
+    glossary_store = GlossaryStore(getattr(_cfg, "GLOSSARY_PATH", None))
     subtitle_writer = None
     subtitle_httpd = None
     if args.subtitle:
@@ -192,6 +219,7 @@ def main(argv: list[str] | None = None) -> int:
                 state_path=subtitle_writer.path,
                 subtitle_writer=subtitle_writer,
                 event_bus=event_bus,
+                glossary_store=glossary_store,
             )
 
     # vad：固定中→英，只预热 en。
@@ -222,6 +250,8 @@ def main(argv: list[str] | None = None) -> int:
             tts_preload_bg_langs=tts_preload_bg_langs,
             event_bus=event_bus,
             progressive_boot=False if args.no_progressive_boot else None,
+            memory=memory,
+            glossary=glossary_store,
         )
 
         if args.mode == "file":

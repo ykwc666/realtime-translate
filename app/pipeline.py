@@ -64,23 +64,31 @@ class TranslatePipeline:
         tts_preload_bg_langs: tuple[str, ...] = (),
         event_bus: EventBus | None = None,
         progressive_boot: bool | None = None,
+        memory=None,
+        glossary=None,
     ) -> None:  # noqa: ANN001
         if progressive_boot is None:
             progressive_boot = bool(getattr(config, "PROGRESSIVE_BOOT", False))
         self.progressive_boot = bool(progressive_boot)
         self.event_bus = event_bus or EventBus()
+        self.memory = memory
+        self.glossary = glossary
         self._boot_pool: ThreadPoolExecutor | None = None
         self._boot_futures: list[Future] = []
         self._boot_done = threading.Event()
         print(
             f"加载模型中（CPU）ASR={config.ASR_BACKEND} MT={config.MT_BACKEND} "
-            f"progressive={self.progressive_boot}…"
+            f"engine={getattr(config, 'MT_ENGINE', 'ct2')} progressive={self.progressive_boot}…"
         )
         t0 = time.perf_counter()
         self._emit_ready("asr_online", "loading")
         self.asr = StreamingAsr(lazy_2pass=self.progressive_boot)
         self._emit_ready("asr_online", "ready", (time.perf_counter() - t0) * 1000.0)
-        self.translator = Translator(lazy_init=self.progressive_boot)
+        self.translator = Translator(
+            lazy_init=self.progressive_boot,
+            memory=self.memory,
+            glossary=self.glossary,
+        )
         self.tts = TtsPlayer() if enable_tts else None
         # 可选 HarvestWriter（仅旁路；见 app/harvest.py）
         self.harvest = harvest
@@ -182,8 +190,8 @@ class TranslatePipeline:
             # ASR/MT tiny warmup（避开 TM 命中句，确保 CT2 两边都热）
             if hasattr(self.translator, "wait_ready"):
                 self.translator.wait_ready(timeout=60.0)
-            _ = self.translator.translate("你好，世界")
-            _ = self.translator.translate("hello world")
+            _ = self.translator.translate("你好，世界", record_memory=False)
+            _ = self.translator.translate("hello world", record_memory=False)
             self._emit_ready("mt", "ready", (time.perf_counter() - t0) * 1000.0)
         except Exception as exc:  # noqa: BLE001
             self._emit_ready("mt", "error", (time.perf_counter() - t0) * 1000.0, str(exc))

@@ -752,7 +752,30 @@ class DualTrackEngine:
                 src = self.force_src_lang
             else:
                 src = detect_lang(clause)
-            mt = self.translator.translate(clause, src_lang=src)
+            ch = getattr(self, "channel", "peer" if getattr(self, "label", "") == "loopback" else "me")
+            if isinstance(self.translator, Translator):
+                bus = getattr(self, "event_bus", None)
+                src_lang_f = src
+                tgt_lang_f = "en" if src == "zh" else "zh"
+
+                def _on_draft(draft_txt: str, _c=clause, _ch=ch, _sl=src_lang_f, _tl=tgt_lang_f) -> None:
+                    if bus is not None and draft_txt:
+                        from .event_bus import DraftMtEvent
+
+                        bus.publish(
+                            DraftMtEvent(
+                                channel=_ch,
+                                src=_c,
+                                draft_tgt=draft_txt,
+                                src_lang=_sl,
+                                tgt_lang=_tl,
+                                utt_id=self._utt_id,
+                            )
+                        )
+
+                mt = self.translator.translate(clause, src_lang=src, channel=ch, on_draft=_on_draft)
+            else:
+                mt = self.translator.translate(clause, src_lang=src)
             self.mt_ms_sum += mt.ms
             self.stats.mt_ms.append(mt.ms)
             self.stats.mt_triggers += 1
@@ -824,7 +847,7 @@ class DualTrackEngine:
                     f"[partial {partial.ms:.0f}ms #{seq} samples={partial.audio_samples}] {text}"
                 )
                 sw = self.subtitle_writer
-                ch = getattr(self, "channel", "peer" if self.label == "loopback" else "me")
+                ch = getattr(self, "channel", "peer" if getattr(self, "label", "") == "loopback" else "me")
                 src_lang_p = self.force_src_lang if self.force_src_lang in ("zh", "en") else detect_lang(text)
                 if sw is not None:
                     if hasattr(sw, "speaking_channel"):

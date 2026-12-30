@@ -8,6 +8,9 @@ from dataclasses import dataclass
 from typing import Callable
 
 from . import config
+from .context_memory import DialogueMemory
+from .glossary import GlossaryStore
+from .mt_llm import LlmError, LlmTranslator
 from .mt_postedit import postedit_en_zh, postedit_zh_en
 from .mt_tm import lookup_tm
 
@@ -21,6 +24,9 @@ class TranslateResult:
     from_tm: bool = False
     # 仅观测（harvest）：postedit 前的模型/TM 文本；生产路径不变。
     mt_raw: str | None = None
+    engine: str = "ct2"
+    draft_text: str | None = None
+    fallback_used: bool = False
 
 
 def detect_lang(text: str) -> str:
@@ -36,9 +42,21 @@ def detect_lang(text: str) -> str:
 
 
 class Translator:
-    def __init__(self, *, lazy_init: bool = False) -> None:
+    def __init__(
+        self,
+        *,
+        lazy_init: bool = False,
+        engine: str | None = None,
+        memory: DialogueMemory | None = None,
+        glossary: GlossaryStore | None = None,
+        llm_client: LlmTranslator | None = None,
+    ) -> None:
         os.environ.setdefault("OMP_NUM_THREADS", str(config.MT_THREADS))
         self.backend = config.MT_BACKEND
+        self.engine = (engine or getattr(config, "MT_ENGINE", "ct2") or "ct2").strip().lower()
+        self.memory = memory
+        self.glossary = glossary
+        self.llm_client = llm_client
         self._init_lock = threading.Lock()
         self._ready = threading.Event()
         self._init_error: Exception | None = None
@@ -151,22 +169,19 @@ class Translator:
             flush=True,
         )
 
-    def translate(self, text: str, src_lang: str | None = None) -> TranslateResult:
-        text = (text or "").strip()
-        if not text:
-            return TranslateResult("zh", "en", "", 0.0)
+    def _get_llm(self) -> LlmTranslator:
+        if self.llm_client is None:
+            self.llm_client = LlmTranslator()
+        return self.llm_client
+
+    def _translate_ct2_or_tf(self, text: str, src: str, tgt: str) -> tuple[str, str, bool]:
+        hit = lookup_tm(text, src)
+        if hit is not None:
+            return hit, hit, True
         if not self._ready.is_set():
             self.wait_ready(timeout=60.0)
         elif self._init_error is not None:
             raise self._init_error
-
-        src = src_lang or detect_lang(text)
-        tgt = "en" if src == "zh" else "zh"
-        t0 = time.perf_counter()
-        hit = lookup_tm(text, src)
-        if hit is not None:
-            ms = (time.perf_counter() - t0) * 1000
-            return TranslateResult(src, tgt, hit, ms, from_tm=True, mt_raw=hit)
         if self.backend == "ct2":
             raw = self._translate_ct2(text, src)
         else:
@@ -176,10 +191,122 @@ class Translator:
             translated = postedit_zh_en(text, raw)
         elif src == "en" and tgt == "zh":
             translated = postedit_en_zh(text, raw)
-        ms = (time.perf_counter() - t0) * 1000
-        return TranslateResult(
-            src, tgt, translated, ms, from_tm=False, mt_raw=raw
+        if self.glossary is not None:
+            direction = f"{src}-{tgt}"
+            translated = self.glossary.apply_exact_hints(text, translated, direction=direction)
+        return translated, raw, False
+
+    def _record_memory(
+        self,
+        *,
+        channel: str,
+        src_lang: str,
+        tgt_lang: str,
+        src: str,
+        tgt: str,
+    ) -> None:
+        if self.memory is not None and tgt:
+            self.memory.add_turn(
+                channel=channel,
+                src_lang=src_lang,
+                tgt_lang=tgt_lang,
+                src=src,
+                tgt=tgt,
+            )
+
+    def translate(
+        self,
+        text: str,
+        src_lang: str | None = None,
+        *,
+        channel: str = "me",
+        on_draft: Callable[[str], None] | None = None,
+        on_token: Callable[[str], None] | None = None,
+        record_memory: bool = True,
+    ) -> TranslateResult:
+        text = (text or "").strip()
+        if not text:
+            return TranslateResult("zh", "en", "", 0.0)
+
+        src = src_lang or detect_lang(text)
+        tgt = "en" if src == "zh" else "zh"
+        t0 = time.perf_counter()
+        active_engine = (self.engine or "ct2").strip().lower()
+
+        if active_engine not in ("llm", "hybrid"):
+            if not self._ready.is_set() and lookup_tm(text, src) is None:
+                self.wait_ready(timeout=60.0)
+            translated, raw, from_tm = self._translate_ct2_or_tf(text, src, tgt)
+            ms = (time.perf_counter() - t0) * 1000
+            if record_memory:
+                self._record_memory(channel=channel, src_lang=src, tgt_lang=tgt, src=text, tgt=translated)
+            return TranslateResult(
+                src, tgt, translated, ms, from_tm=from_tm, mt_raw=raw, engine="ct2"
+            )
+
+        ctx_turns = self.memory.recent() if self.memory is not None else []
+        direction = f"{src}-{tgt}"
+        gloss_hits = (
+            self.glossary.match_relevant(text, direction=direction)
+            if self.glossary is not None
+            else []
         )
+
+        draft_text: str | None = None
+        draft_raw: str | None = None
+        draft_tm = False
+        if active_engine == "hybrid":
+            try:
+                draft_text, draft_raw, draft_tm = self._translate_ct2_or_tf(text, src, tgt)
+                if callable(on_draft) and draft_text:
+                    on_draft(draft_text)
+            except Exception as exc:  # noqa: BLE001
+                print(f"[MT hybrid draft error] {exc}")
+
+        try:
+            llm_res = self._get_llm().translate(
+                text,
+                src,
+                tgt,
+                context_turns=ctx_turns,
+                glossary_entries=gloss_hits,
+                on_token=on_token,
+            )
+            final_text = llm_res.text or draft_text or ""
+            ms = (time.perf_counter() - t0) * 1000
+            if record_memory:
+                self._record_memory(channel=channel, src_lang=src, tgt_lang=tgt, src=text, tgt=final_text)
+            return TranslateResult(
+                src,
+                tgt,
+                final_text,
+                ms,
+                from_tm=False,
+                mt_raw=final_text,
+                engine="llm" if active_engine == "llm" else "hybrid",
+                draft_text=draft_text,
+                fallback_used=False,
+            )
+        except LlmError as exc:
+            print(f"[MT LLM fallback->ct2] {exc}")
+            if draft_text is not None:
+                final_text, raw, from_tm = draft_text, draft_raw or draft_text, draft_tm
+            else:
+                final_text, raw, from_tm = self._translate_ct2_or_tf(text, src, tgt)
+            ms = (time.perf_counter() - t0) * 1000
+            if record_memory:
+                self._record_memory(channel=channel, src_lang=src, tgt_lang=tgt, src=text, tgt=final_text)
+            return TranslateResult(
+                src,
+                tgt,
+                final_text,
+                ms,
+                from_tm=from_tm,
+                mt_raw=raw,
+                engine="ct2",
+                draft_text=draft_text,
+                fallback_used=True,
+            )
 
     def _translate_transformers(self, text: str, src: str) -> str:
         tok = self._tok_zh_en if src == "zh" else self._tok_en_zh

@@ -52,6 +52,13 @@ VAD_TEN_THRESHOLD = 0.4
 
 # mt: transformers | ct2
 MT_BACKEND = "ct2"
+# mt engine: ct2 | llm | hybrid（默认 ct2 保持离线零依赖与 V2 冻结读数不变）
+MT_ENGINE = "ct2"
+MT_CONTEXT_TURNS = 5
+GLOSSARY_PATH = ROOT / "data" / "glossary.json"
+MT_LLM_BASE_URL = "http://127.0.0.1:11434/v1"
+MT_LLM_MODEL = "qwen2.5:1.5b"
+MT_LLM_TIMEOUT_SEC = 2.5
 OPUS_ZH_EN = MODELS_DIR / "opus-mt-zh-en"
 OPUS_EN_ZH = MODELS_DIR / "opus-mt-en-zh"
 # zh→en：通话域 LoRA CT2（data/mt_call_seed）；回退可改回 opus-mt-zh-en-ct2
