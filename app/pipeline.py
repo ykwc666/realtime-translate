@@ -66,6 +66,7 @@ class TranslatePipeline:
         progressive_boot: bool | None = None,
         memory=None,
         glossary=None,
+        llm_client=None,
     ) -> None:  # noqa: ANN001
         if progressive_boot is None:
             progressive_boot = bool(getattr(config, "PROGRESSIVE_BOOT", False))
@@ -73,6 +74,7 @@ class TranslatePipeline:
         self.event_bus = event_bus or EventBus()
         self.memory = memory
         self.glossary = glossary
+        self.llm_client = llm_client
         self._boot_pool: ThreadPoolExecutor | None = None
         self._boot_futures: list[Future] = []
         self._boot_done = threading.Event()
@@ -88,6 +90,7 @@ class TranslatePipeline:
             lazy_init=self.progressive_boot,
             memory=self.memory,
             glossary=self.glossary,
+            llm_client=self.llm_client,
         )
         self.tts = TtsPlayer() if enable_tts else None
         # 可选 HarvestWriter（仅旁路；见 app/harvest.py）
@@ -258,6 +261,16 @@ class TranslatePipeline:
             self._boot_pool.submit(_load_tts),
             self._boot_pool.submit(_load_punct),
         ]
+        if str(getattr(config, "MT_ENGINE", "ct2")).strip().lower() in ("llm", "hybrid"):
+            def _load_llm() -> None:
+                if hasattr(self.translator, "warmup_llm"):
+                    self.translator.warmup_llm(
+                        on_status=lambda st, ms, detail: self._emit_ready(
+                            "llm", st, ms, detail
+                        )
+                    )
+
+            self._boot_futures.append(self._boot_pool.submit(_load_llm))
 
         def _mark_done() -> None:
             for f in list(self._boot_futures):
@@ -309,6 +322,16 @@ class TranslatePipeline:
                 pool.shutdown(wait=False)
             except Exception:  # noqa: BLE001
                 pass
+        for llm in (
+            getattr(self, "llm_client", None),
+            getattr(getattr(self, "translator", None), "llm_client", None),
+        ):
+            closer = getattr(llm, "close", None)
+            if callable(closer):
+                try:
+                    closer()
+                except Exception:  # noqa: BLE001
+                    pass
         if self.session_recorder is not None:
             try:
                 self.session_recorder.close()

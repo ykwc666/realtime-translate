@@ -7,11 +7,18 @@
 """
 from __future__ import annotations
 
+import atexit
 import json
 import os
+import socket
+import subprocess
+import sys
+import threading
 import time
 from dataclasses import dataclass
+from pathlib import Path
 from typing import Any, Callable
+from urllib.parse import urlparse
 
 import requests
 
@@ -113,6 +120,10 @@ class LlmTranslator:
     def __init__(self, cfg: LlmMtConfig | None = None) -> None:
         self.cfg = cfg or LlmMtConfig.from_env_and_config()
         self._session = requests.Session()
+        host = (urlparse(self.cfg.base_url).hostname or "").lower()
+        if host in ("127.0.0.1", "localhost", "::1"):
+            # 防止 Windows 系统代理劫持本地回环请求
+            self._session.trust_env = False
 
     def _endpoint(self) -> str:
         base = self.cfg.base_url.rstrip("/")
@@ -237,3 +248,267 @@ class LlmTranslator:
             model=self.cfg.model,
             prompt_messages=messages,
         )
+
+
+def _pick_free_port() -> int:
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
+        s.bind(("127.0.0.1", 0))
+        return int(s.getsockname()[1])
+
+
+class LocalLlamaTranslator:
+    """托管本地 llama-server.exe sidecar（官方 multi-ISA AVX2 CPU + KV-cache 复用）。"""
+
+    def __init__(
+        self,
+        model_path: Path | str | None = None,
+        *,
+        server_exe: Path | str | None = None,
+        n_ctx: int | None = None,
+        n_threads: int | None = None,
+        temperature: float = 0.1,
+    ) -> None:
+        self.model_path = Path(
+            model_path
+            if model_path is not None
+            else getattr(
+                config,
+                "MT_LOCAL_GGUF_PATH",
+                config.MODELS_DIR / "llm" / "qwen2.5-1.5b-instruct-q4_k_m.gguf",
+            )
+        )
+        self.server_exe = Path(
+            server_exe
+            if server_exe is not None
+            else getattr(
+                config,
+                "MT_LOCAL_LLAMA_SERVER",
+                config.MODELS_DIR / "llm" / "bin" / "llama-server.exe",
+            )
+        )
+        self.n_ctx = int(n_ctx if n_ctx is not None else getattr(config, "MT_LLM_N_CTX", 2048))
+        self.n_threads = int(
+            n_threads if n_threads is not None else getattr(config, "MT_LLM_THREADS", 6)
+        )
+        self.temperature = float(temperature)
+        self._proc: subprocess.Popen | None = None
+        self._client: LlmTranslator | None = None
+        self._port: int | None = None
+        self._load_lock = threading.Lock()
+        self._ready = threading.Event()
+        self._load_error: Exception | None = None
+        atexit.register(self.close)
+
+    def close(self) -> None:
+        proc = self._proc
+        self._proc = None
+        self._client = None
+        if proc is not None and proc.poll() is None:
+            try:
+                proc.terminate()
+                proc.wait(timeout=3.0)
+            except Exception:  # noqa: BLE001
+                try:
+                    proc.kill()
+                except Exception:  # noqa: BLE001
+                    pass
+
+    def _ensure_loaded(self) -> LlmTranslator:
+        if self._client is not None and self._proc is not None and self._proc.poll() is None:
+            return self._client
+        with self._load_lock:
+            if self._client is not None and self._proc is not None and self._proc.poll() is None:
+                return self._client
+            if not self.model_path.is_file():
+                err = LlmUnavailableError(f"缺少本地 GGUF 模型: {self.model_path}")
+                self._load_error = err
+                self._ready.set()
+                raise err
+            if not self.server_exe.is_file():
+                err = LlmUnavailableError(
+                    f"缺少 llama-server.exe: {self.server_exe}（请运行 scripts/download_local_llm.py）"
+                )
+                self._load_error = err
+                self._ready.set()
+                raise err
+
+            t0 = time.perf_counter()
+            port = _pick_free_port()
+            cmd = [
+                str(self.server_exe),
+                "-m",
+                str(self.model_path),
+                "--host",
+                "127.0.0.1",
+                "--port",
+                str(port),
+                "-t",
+                str(self.n_threads),
+                "-c",
+                str(self.n_ctx),
+                "--cache-reuse",
+                "256",
+            ]
+            kwargs: dict[str, Any] = {
+                "stdout": subprocess.DEVNULL,
+                "stderr": subprocess.DEVNULL,
+                "cwd": str(self.server_exe.parent),
+            }
+            if sys.platform == "win32":
+                kwargs["creationflags"] = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+            try:
+                print(
+                    f"[load] 启动本地 llama-server ({self.model_path.name}, threads={self.n_threads}, port={port})…",
+                    flush=True,
+                )
+                proc = subprocess.Popen(cmd, **kwargs)
+                self._proc = proc
+                self._port = port
+                health_sess = requests.Session()
+                health_sess.trust_env = False
+                health_url = f"http://127.0.0.1:{port}/health"
+                deadline = time.perf_counter() + 30.0
+                while time.perf_counter() < deadline:
+                    if proc.poll() is not None:
+                        raise LlmUnavailableError(
+                            f"llama-server 启动后意外退出 (returncode={proc.returncode})"
+                        )
+                    try:
+                        r = health_sess.get(health_url, timeout=1.0)
+                        if r.status_code == 200:
+                            break
+                    except requests.RequestException:
+                        pass
+                    time.sleep(0.2)
+                else:
+                    raise LlmTimeoutError("llama-server 30s 内未就绪")
+
+                local_timeout = float(getattr(config, "MT_LLM_LOCAL_TIMEOUT_SEC", 10.0) or 10.0)
+                self._client = LlmTranslator(
+                    LlmMtConfig(
+                        base_url=f"http://127.0.0.1:{port}/v1",
+                        api_key="local",
+                        model=self.model_path.name,
+                        timeout_sec=local_timeout,
+                        temperature=self.temperature,
+                    )
+                )
+                self._load_error = None
+                self._ready.set()
+                print(
+                    f"[load] 本地 LLM sidecar 就绪 {(time.perf_counter() - t0):.1f}s (http://127.0.0.1:{port})",
+                    flush=True,
+                )
+                return self._client
+            except Exception as exc:  # noqa: BLE001
+                self.close()
+                err = exc if isinstance(exc, LlmError) else LlmUnavailableError(f"本地 LLM 启动失败: {exc}")
+                self._load_error = err
+                self._ready.set()
+                raise err from exc
+
+    def start_async_load(
+        self,
+        on_status: Callable[[str, float | None, str], None] | None = None,
+    ) -> None:
+        if self._client is not None and self._proc is not None and self._proc.poll() is None:
+            if on_status:
+                on_status("ready", 0.0, "already loaded")
+            return
+
+        def _bg() -> None:
+            t0 = time.perf_counter()
+            if on_status:
+                on_status("loading", None, self.model_path.name)
+            try:
+                self._ensure_loaded()
+                if on_status:
+                    on_status("ready", (time.perf_counter() - t0) * 1000.0, "")
+            except Exception as exc:  # noqa: BLE001
+                if on_status:
+                    on_status("error", (time.perf_counter() - t0) * 1000.0, str(exc))
+
+        threading.Thread(target=_bg, name="local-llm-loader", daemon=True).start()
+
+    def wait_ready(self, timeout: float = 60.0) -> bool:
+        if self._client is not None:
+            return True
+        ok = self._ready.wait(timeout=timeout)
+        if not ok:
+            return False
+        if self._load_error is not None:
+            raise self._load_error
+        return self._client is not None
+
+    def chat_text(
+        self,
+        messages: list[dict[str, str]],
+        *,
+        stream: bool = False,
+        on_token: Callable[[str], None] | None = None,
+        max_tokens: int = 256,
+        temperature: float | None = None,
+        timeout_sec: float | None = None,
+    ) -> str:
+        client = self._ensure_loaded()
+        return client.chat_text(
+            messages,
+            stream=stream,
+            on_token=on_token,
+            max_tokens=max_tokens,
+            temperature=temperature,
+            timeout_sec=timeout_sec,
+        )
+
+    def translate(
+        self,
+        text: str,
+        src_lang: str,
+        tgt_lang: str,
+        *,
+        context_turns: list[Turn] | None = None,
+        glossary_entries: list[dict[str, str]] | None = None,
+        on_token: Callable[[str], None] | None = None,
+    ) -> LlmTranslateResult:
+        client = self._ensure_loaded()
+        return client.translate(
+            text,
+            src_lang,
+            tgt_lang,
+            context_turns=context_turns,
+            glossary_entries=glossary_entries,
+            on_token=on_token,
+        )
+
+
+def create_llm_translator(
+    cfg: LlmMtConfig | None = None,
+) -> LlmTranslator | LocalLlamaTranslator:
+    """按优先级选择 LLM 后端：
+    1) 显式环境变量 RT_LLM_BASE_URL / OPENAI_BASE_URL 或 MT_LLM_BACKEND='http' -> HTTP OpenAI-compatible
+    2) MT_LLM_BACKEND in ('auto','local') 且本地 GGUF 与 llama-server.exe 均存在 -> LocalLlamaTranslator
+    3) 其他 -> HTTP LlmTranslator
+    """
+    backend = str(getattr(config, "MT_LLM_BACKEND", "auto") or "auto").strip().lower()
+    env_url = (
+        os.environ.get("RT_LLM_BASE_URL") or os.environ.get("OPENAI_BASE_URL") or ""
+    ).strip()
+    if env_url or backend == "http":
+        return LlmTranslator(cfg)
+    gguf = Path(
+        getattr(
+            config,
+            "MT_LOCAL_GGUF_PATH",
+            config.MODELS_DIR / "llm" / "qwen2.5-1.5b-instruct-q4_k_m.gguf",
+        )
+    )
+    server_exe = Path(
+        getattr(
+            config,
+            "MT_LOCAL_LLAMA_SERVER",
+            config.MODELS_DIR / "llm" / "bin" / "llama-server.exe",
+        )
+    )
+    if backend in ("auto", "local") and gguf.is_file() and server_exe.is_file():
+        return LocalLlamaTranslator(gguf, server_exe=server_exe)
+    return LlmTranslator(cfg)

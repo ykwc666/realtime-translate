@@ -59,6 +59,13 @@ GLOSSARY_PATH = ROOT / "data" / "glossary.json"
 MT_LLM_BASE_URL = "http://127.0.0.1:11434/v1"
 MT_LLM_MODEL = "qwen2.5:1.5b"
 MT_LLM_TIMEOUT_SEC = 2.5
+# 本地进程内 GGUF 推理（auto: 优先环境变量 HTTP -> 其次本地 GGUF -> 回退 HTTP）
+MT_LLM_BACKEND = "auto"
+MT_LOCAL_GGUF_PATH = MODELS_DIR / "llm" / "qwen2.5-1.5b-instruct-q4_k_m.gguf"
+MT_LOCAL_LLAMA_SERVER = MODELS_DIR / "llm" / "bin" / "llama-server.exe"
+MT_LLM_THREADS = 6
+MT_LLM_N_CTX = 2048
+MT_LLM_LOCAL_TIMEOUT_SEC = 10.0
 OPUS_ZH_EN = MODELS_DIR / "opus-mt-zh-en"
 OPUS_EN_ZH = MODELS_DIR / "opus-mt-en-zh"
 # zh→en：通话域 LoRA CT2（data/mt_call_seed）；回退可改回 opus-mt-zh-en-ct2

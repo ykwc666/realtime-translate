@@ -10,7 +10,7 @@ from typing import Callable
 from . import config
 from .context_memory import DialogueMemory
 from .glossary import GlossaryStore
-from .mt_llm import LlmError, LlmTranslator
+from .mt_llm import LlmError, LlmTranslator, create_llm_translator
 from .mt_postedit import postedit_en_zh, postedit_zh_en
 from .mt_tm import lookup_tm
 
@@ -169,10 +169,24 @@ class Translator:
             flush=True,
         )
 
-    def _get_llm(self) -> LlmTranslator:
+    def _get_llm(self):
         if self.llm_client is None:
-            self.llm_client = LlmTranslator()
+            self.llm_client = create_llm_translator()
         return self.llm_client
+
+    def warmup_llm(
+        self,
+        on_status: Callable[[str, float | None, str], None] | None = None,
+    ) -> None:
+        llm = self._get_llm()
+        starter = getattr(llm, "start_async_load", None)
+        if callable(starter):
+            starter(on_status=on_status)
+            waiter = getattr(llm, "wait_ready", None)
+            if callable(waiter):
+                waiter(timeout=60.0)
+        elif on_status:
+            on_status("skipped", None, "http backend")
 
     def _translate_ct2_or_tf(self, text: str, src: str, tgt: str) -> tuple[str, str, bool]:
         hit = lookup_tm(text, src)

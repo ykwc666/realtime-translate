@@ -253,7 +253,25 @@ def main(argv: list[str] | None = None) -> int:
     event_bus = EventBus()
     memory = DialogueMemory(max_turns=int(getattr(_cfg, "MT_CONTEXT_TURNS", 5)))
     glossary_store = GlossaryStore(getattr(_cfg, "GLOSSARY_PATH", None))
-    copilot = MeetingCopilot(memory, glossary_store)
+    shared_llm = None
+    from pathlib import Path as _Path
+
+    _gguf_exists = _Path(
+        getattr(
+            _cfg,
+            "MT_LOCAL_GGUF_PATH",
+            _cfg.MODELS_DIR / "llm" / "qwen2.5-1.5b-instruct-q4_k_m.gguf",
+        )
+    ).is_file()
+    _env_llm = bool(
+        __import__("os").environ.get("RT_LLM_BASE_URL")
+        or __import__("os").environ.get("OPENAI_BASE_URL")
+    )
+    if _gguf_exists or _env_llm or str(getattr(_cfg, "MT_ENGINE", "ct2")).lower() in ("llm", "hybrid"):
+        from app.mt_llm import create_llm_translator
+
+        shared_llm = create_llm_translator()
+    copilot = MeetingCopilot(memory, glossary_store, llm_client=shared_llm)
     subtitle_writer = None
     subtitle_httpd = None
     pipe = None
@@ -313,6 +331,7 @@ def main(argv: list[str] | None = None) -> int:
             progressive_boot=False if args.no_progressive_boot else None,
             memory=memory,
             glossary=glossary_store,
+            llm_client=shared_llm,
         )
 
         if args.mode == "file":

@@ -116,7 +116,7 @@ class MeetingCopilot:
                 {"role": "user", "content": _turns_to_transcript(turns)},
             ]
             try:
-                raw = self.llm_client.chat_text(messages, stream=False, max_tokens=400, timeout_sec=6.0)
+                raw = self.llm_client.chat_text(messages, stream=False, max_tokens=400, timeout_sec=20.0)
                 parsed = _extract_json_block(raw)
                 if parsed and parsed.get("summary"):
                     return {
@@ -162,7 +162,7 @@ class MeetingCopilot:
                 {"role": "user", "content": _turns_to_transcript(turns)},
             ]
             try:
-                raw = self.llm_client.chat_text(messages, stream=False, max_tokens=320, timeout_sec=6.0)
+                raw = self.llm_client.chat_text(messages, stream=False, max_tokens=320, timeout_sec=20.0)
                 parsed = _extract_json_block(raw)
                 items = (parsed or {}).get("replies") or []
                 replies = [
