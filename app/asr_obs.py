@@ -3,10 +3,12 @@ from __future__ import annotations
 
 import re
 
-# 展示标点：模型偶发把 ASR 已有句末再叠一层（？？ / ，。）
+# 展示标点：模型偶发把 ASR 已有句末再叠一层（？？ / ，。 / .。 / ,，）
 _DUP_SENT_END = re.compile(r"([。？！?!，,])\1+")
 _COMMA_THEN_END = re.compile(r"[，,]+([。？！?!])")
 _END_THEN_COMMA = re.compile(r"([。？！?!])[，,]+")
+_ASCII_THEN_CJK_PUNCT = re.compile(r"\s*([.?!,])\s*[。？！，]+")
+_CJK_THEN_ASCII_PUNCT = re.compile(r"[。？！，]+\s*([.?!,])")
 
 # SenseVoice 常把极短回应听成日语假名；按 force_src_lang 映射后再走 MT。
 # key = 去标点后的串（与 finalize 里 content 规范化一致）。
@@ -30,8 +32,10 @@ KANA_AFFIRM_TO_EN: dict[str, str] = {
 
 
 def dedupe_display_punct(punctuated: str) -> str:
-    """只用于展示：去掉叠出的连续句末/逗号垃圾。不改送 MT 的串。"""
+    """只用于展示：去掉叠出的连续句末/逗号垃圾及中英混合双标点。不改送 MT 的串。"""
     s = punctuated or ""
+    s = _ASCII_THEN_CJK_PUNCT.sub(r"\1", s)
+    s = _CJK_THEN_ASCII_PUNCT.sub(r"\1", s)
     s = _DUP_SENT_END.sub(r"\1", s)
     s = _COMMA_THEN_END.sub(r"\1", s)
     s = _END_THEN_COMMA.sub(r"\1", s)

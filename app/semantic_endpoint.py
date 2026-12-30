@@ -181,7 +181,9 @@ class SemanticTurnDetector:
     def has_onnx_model(self) -> bool:
         return self._onnx_path.is_file()
 
-    def assess(self, text: str) -> TurnAssessment:
+    def assess(
+        self, text: str, *, force_src_lang: str | None = None
+    ) -> TurnAssessment:
         t = (text or "").strip()
         if not t:
             return TurnAssessment(0.5, "uncertain", self._normal, "empty")
@@ -195,6 +197,9 @@ class SemanticTurnDetector:
         no_punct = re.sub(r"[。？！?!.，,；;：:、]+$", "", core).strip()
         if not no_punct:
             return TurnAssessment(0.5, "uncertain", self._normal, "punct_only")
+
+        if force_src_lang == "en" and not re.search(r"[A-Za-z]", no_punct):
+            return TurnAssessment(0.5, "uncertain", self._normal, "en_non_latin_noise")
 
         if has_cjk:
             return self._assess_zh(core, no_punct)

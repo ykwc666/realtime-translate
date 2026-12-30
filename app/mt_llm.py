@@ -106,6 +106,38 @@ def is_hy_mt_model(model_name: str) -> bool:
     return "hy-mt" in low or "hunyuan-mt" in low
 
 
+_MAX_CONTEXT_TURN_CHARS = 140
+_MAX_CONTEXT_TOTAL_CHARS = 650
+
+
+def _cap_context_turns(
+    context_turns: list[Turn] | None,
+    *,
+    max_turns: int = 5,
+    max_turn_chars: int = _MAX_CONTEXT_TURN_CHARS,
+    max_total_chars: int = _MAX_CONTEXT_TOTAL_CHARS,
+) -> list[tuple[str, str, str]]:
+    """裁剪上下文防止单条长独白塞爆本地 CPU prefill（优先保留最近几轮）。"""
+    if not context_turns:
+        return []
+    kept: list[tuple[str, str, str]] = []
+    total = 0
+    for t in reversed(list(context_turns)[-max_turns:]):
+        s = (t.src or "").strip()
+        g = (t.tgt or "").strip()
+        if len(s) > max_turn_chars:
+            s = s[:max_turn_chars].rstrip() + "…"
+        if len(g) > max_turn_chars:
+            g = g[:max_turn_chars].rstrip() + "…"
+        cost = len(s) + len(g) + 12
+        if kept and total + cost > max_total_chars:
+            break
+        kept.append((t.role_label(), s, g))
+        total += cost
+    kept.reverse()
+    return kept
+
+
 def build_translation_messages(
     text: str,
     src_lang: str,
@@ -115,6 +147,7 @@ def build_translation_messages(
     glossary_entries: list[dict[str, str]] | None = None,
     model_name: str = "",
 ) -> list[dict[str, str]]:
+    capped_ctx = _cap_context_turns(context_turns)
     if is_hy_mt_model(model_name):
         # 腾讯 HY-MT1.5 官方无 system_prompt 模板（术语干预 + 上下文翻译）
         tgt_zh = "英语" if tgt_lang == "en" else "中文"
@@ -122,8 +155,8 @@ def build_translation_messages(
         if glossary_entries:
             g_lines = [f"{e['src']} 翻译成 {e['tgt']}" for e in glossary_entries]
             parts.append("参考下面的翻译：\n" + "\n".join(g_lines))
-        if context_turns:
-            c_lines = [f"{t.src} -> {t.tgt}" for t in context_turns]
+        if capped_ctx:
+            c_lines = [f"{s} -> {g}" for _role, s, g in capped_ctx]
             parts.append("\n".join(c_lines))
             parts.append(
                 f"参考上面的信息，把下面的文本翻译成{tgt_zh}，注意不需要翻译上文，也不要额外解释：\n{text}"
@@ -139,8 +172,8 @@ def build_translation_messages(
     if glossary_entries:
         g_lines = [f"{e['src']}=>{e['tgt']}" for e in glossary_entries]
         user_parts.append("Glossary: " + "; ".join(g_lines))
-    if context_turns:
-        c_lines = [f"[{t.role_label()}] {t.src} -> {t.tgt}" for t in context_turns]
+    if capped_ctx:
+        c_lines = [f"[{role}] {s} -> {g}" for role, s, g in capped_ctx]
         user_parts.append("Context:\n" + "\n".join(c_lines))
     user_parts.append(f"Translate to {tgt_name}:\n{text}")
     return [
@@ -219,10 +252,12 @@ class LlmTranslator:
 
         chunks: list[str] = []
         try:
-            for raw_line in resp.iter_lines(decode_unicode=True):
-                if not raw_line:
+            # llama-server SSE 常不带 charset=utf-8，requests 默认会按 ISO-8859-1 解码导致中文乱码；
+            # 这里强制按原始字节 + UTF-8 解码。
+            for raw_bytes in resp.iter_lines(decode_unicode=False):
+                if not raw_bytes:
                     continue
-                line = raw_line.strip()
+                line = raw_bytes.decode("utf-8", errors="replace").strip()
                 if not line.startswith("data:"):
                     continue
                 body = line[5:].strip()
@@ -333,6 +368,7 @@ class LocalLlamaTranslator:
         self._client: LlmTranslator | None = None
         self._port: int | None = None
         self._load_lock = threading.Lock()
+        self._req_lock = threading.Lock()
         self._ready = threading.Event()
         self._load_error: Exception | None = None
         atexit.register(self.close)
@@ -492,15 +528,16 @@ class LocalLlamaTranslator:
         temperature: float | None = None,
         timeout_sec: float | None = None,
     ) -> str:
-        client = self._ensure_loaded()
-        return client.chat_text(
-            messages,
-            stream=stream,
-            on_token=on_token,
-            max_tokens=max_tokens,
-            temperature=temperature,
-            timeout_sec=timeout_sec,
-        )
+        with self._req_lock:
+            client = self._ensure_loaded()
+            return client.chat_text(
+                messages,
+                stream=stream,
+                on_token=on_token,
+                max_tokens=max_tokens,
+                temperature=temperature,
+                timeout_sec=timeout_sec,
+            )
 
     def translate(
         self,
@@ -512,15 +549,16 @@ class LocalLlamaTranslator:
         glossary_entries: list[dict[str, str]] | None = None,
         on_token: Callable[[str], None] | None = None,
     ) -> LlmTranslateResult:
-        client = self._ensure_loaded()
-        return client.translate(
-            text,
-            src_lang,
-            tgt_lang,
-            context_turns=context_turns,
-            glossary_entries=glossary_entries,
-            on_token=on_token,
-        )
+        with self._req_lock:
+            client = self._ensure_loaded()
+            return client.translate(
+                text,
+                src_lang,
+                tgt_lang,
+                context_turns=context_turns,
+                glossary_entries=glossary_entries,
+                on_token=on_token,
+            )
 
 
 def create_llm_translator(

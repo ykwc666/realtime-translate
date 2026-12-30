@@ -127,7 +127,7 @@ class MeetingCopilot:
                 {"role": "user", "content": _turns_to_transcript(turns)},
             ]
             try:
-                raw = self.llm_client.chat_text(messages, stream=False, max_tokens=400, timeout_sec=20.0)
+                raw = self.llm_client.chat_text(messages, stream=False, max_tokens=400, timeout_sec=30.0)
                 parsed = _extract_json_block(raw)
                 if parsed and parsed.get("summary"):
                     return {
@@ -240,7 +240,7 @@ class MeetingCopilot:
                 {"role": "user", "content": "\n".join(lines[-80:])},
             ]
             try:
-                raw = self.llm_client.chat_text(messages, stream=False, max_tokens=600, timeout_sec=10.0)
+                raw = self.llm_client.chat_text(messages, stream=False, max_tokens=600, timeout_sec=35.0)
                 parsed = _extract_json_block(raw)
                 if parsed and parsed.get("summary"):
                     exec_summary = str(parsed["summary"])

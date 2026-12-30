@@ -225,6 +225,23 @@ class Translator:
             translated = self.glossary.apply_exact_hints(text, translated, direction=direction)
         return translated, raw, False
 
+    def should_refine_with_llm(self, text: str, src_lang: str, tgt_lang: str) -> bool:
+        """判断 hybrid 异步精修是否应调用 LLM（遵守 MT_SMART_ROUTE_SIMPLE）。"""
+        t = (text or "").strip()
+        if not t:
+            return False
+        if not bool(getattr(config, "MT_SMART_ROUTE_SIMPLE", False)):
+            return True
+        direction = f"{src_lang}-{tgt_lang}"
+        gloss_hits = (
+            self.glossary.match_relevant(t, direction=direction)
+            if self.glossary is not None
+            else []
+        )
+        if gloss_hits:
+            return True
+        return not _is_simple_short_utterance(t, src_lang)
+
     def refine_with_llm(
         self,
         text: str,

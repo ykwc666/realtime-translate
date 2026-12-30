@@ -360,6 +360,8 @@ class DualTrackEngine:
         self._unchanged_partials = 0
         self._utt_announced = False
         self._forced_truncation = False
+        self._pending_refine_specs: list[dict] = []
+        self._last_final_provisional = False
         self._holding_cut = False
         self._hold_t0 = 0.0
         self._asr_loop = False
@@ -749,6 +751,8 @@ class DualTrackEngine:
         sub_lines: list[dict] = []
         raw_bits: list[str] = []
         now = time.perf_counter()
+        self._last_final_provisional = False
+        self._pending_refine_specs = []
         for clause in clauses:
             clause = (clause or "").strip()
             if not clause:
@@ -770,7 +774,8 @@ class DualTrackEngine:
                     and bus is not None
                     and bool(getattr(config, "MT_HYBRID_ASYNC_REFINE", True))
                 ):
-                    # 快层 CT2 立即返回（~100ms，不阻塞音频线程），慢层 LLM 后台流式原地精修
+                    # 快层 CT2 立即返回（~100ms，不阻塞音频线程）；异步精修推迟到 final_channel 之后启动，
+                    # 防止 FinalRefineEvent 抢跑丢帧、多子句互相覆盖，以及绕过智能短句路由。
                     t_d0 = time.perf_counter()
                     draft_txt, draft_raw, draft_tm = self.translator._translate_ct2_or_tf(
                         clause, src_lang_f, tgt_lang_f
@@ -787,51 +792,39 @@ class DualTrackEngine:
                         engine="ct2",
                         draft_text=draft_txt,
                     )
-                    self._last_final_provisional = True
-                    _clause_snap = clause
-
-                    def _bg_refine() -> None:
-                        from .event_bus import FinalRefineEvent
-
-                        acc: list[str] = []
-
-                        def _on_tok(tok: str) -> None:
-                            acc.append(tok)
-                            partial = "".join(acc).strip()
-                            if partial:
-                                bus.publish(
-                                    FinalRefineEvent(
-                                        utt_id=utt_id_snap,
-                                        channel=ch,
-                                        src=_clause_snap,
-                                        tgt=partial,
-                                        src_lang=src_lang_f,
-                                        tgt_lang=tgt_lang_f,
-                                        done=False,
-                                    )
-                                )
-
-                        refined = self.translator.refine_with_llm(
-                            _clause_snap,
-                            src_lang_f,
-                            tgt_lang_f,
-                            channel=ch,
-                            on_token=_on_tok,
+                    need_refine = self.translator.should_refine_with_llm(
+                        clause, src_lang_f, tgt_lang_f
+                    )
+                    if need_refine:
+                        self._pending_refine_specs.append(
+                            {
+                                "clause": clause,
+                                "src_lang": src_lang_f,
+                                "tgt_lang": tgt_lang_f,
+                                "channel": ch,
+                                "draft": draft_txt,
+                                "skip_llm": False,
+                            }
                         )
-                        if refined:
-                            bus.publish(
-                                FinalRefineEvent(
-                                    utt_id=utt_id_snap,
-                                    channel=ch,
-                                    src=_clause_snap,
-                                    tgt=refined,
-                                    src_lang=src_lang_f,
-                                    tgt_lang=tgt_lang_f,
-                                    done=True,
-                                )
-                            )
-
-                    threading.Thread(target=_bg_refine, name="mt-refine", daemon=True).start()
+                        self._last_final_provisional = True
+                    else:
+                        self.translator._record_memory(
+                            channel=ch,
+                            src_lang=src_lang_f,
+                            tgt_lang=tgt_lang_f,
+                            src=clause,
+                            tgt=draft_txt,
+                        )
+                        self._pending_refine_specs.append(
+                            {
+                                "clause": clause,
+                                "src_lang": src_lang_f,
+                                "tgt_lang": tgt_lang_f,
+                                "channel": ch,
+                                "draft": draft_txt,
+                                "skip_llm": True,
+                            }
+                        )
                 else:
                     acc_tok: list[str] = []
 
@@ -1291,12 +1284,19 @@ class DualTrackEngine:
         self._translate_final(full, mute_cb=mute_cb)
         display_src = full
         if bool(getattr(config, "ASR_PUNCT_DISPLAY", False)):
-            from .punct import add_punctuation
+            is_en_already_puncted = bool(
+                (self.force_src_lang == "en" or detect_lang(full) == "en")
+                and re.search(r"[.?!,]", full)
+            )
+            if is_en_already_puncted:
+                puncted_display = dedupe_display_punct(full)
+            else:
+                from .punct import add_punctuation
 
-            puncted, punct_ms = add_punctuation(full)
-            puncted_display = dedupe_display_punct(puncted or full)
-            if punct_ms > 0 and puncted_display != full:
-                print(f"[punct {punct_ms:.0f}ms] {full!r} → {puncted_display!r}")
+                puncted, punct_ms = add_punctuation(full)
+                puncted_display = dedupe_display_punct(puncted or full)
+                if punct_ms > 0 and puncted_display != full:
+                    print(f"[punct {punct_ms:.0f}ms] {full!r} → {puncted_display!r}")
             display_src, _drop_n = self.pick_display_src(full, puncted_display)
             if _drop_n >= 4:
                 # 检出丢失（即便随后回退，也先记账）
@@ -1364,6 +1364,85 @@ class DualTrackEngine:
                     provisional=prov,
                 )
             )
+        pending_specs = list(getattr(self, "_pending_refine_specs", ()) or ())
+        self._pending_refine_specs = []
+        if (
+            bus is not None
+            and pending_specs
+            and any(not s.get("skip_llm") for s in pending_specs)
+        ):
+            utt_id_snap = self._utt_id
+            bus_snap = bus
+            ch_snap = ch
+            src_lang_snap = src_lang_f
+            tgt_lang_snap = tgt_lang_f
+            full_src_snap = self.stats.source
+
+            def _bg_refine_batch() -> None:
+                from .event_bus import FinalRefineEvent
+
+                parts = [str(s.get("draft") or "") for s in pending_specs]
+                for idx, spec in enumerate(pending_specs):
+                    if spec.get("skip_llm"):
+                        continue
+                    clause_s = str(spec["clause"])
+                    sl_s = str(spec["src_lang"])
+                    tl_s = str(spec["tgt_lang"])
+                    ch_s = str(spec["channel"])
+                    draft_s = str(spec.get("draft") or "")
+                    acc: list[str] = []
+
+                    def _on_tok(tok: str, _idx=idx, _acc=acc, _draft=draft_s) -> None:
+                        _acc.append(tok)
+                        cur_parts = list(parts)
+                        cur_parts[_idx] = "".join(_acc).strip() or _draft
+                        joined = " ".join(p for p in cur_parts if p).strip()
+                        if joined:
+                            bus_snap.publish(
+                                FinalRefineEvent(
+                                    utt_id=utt_id_snap,
+                                    channel=ch_snap,
+                                    src=full_src_snap,
+                                    tgt=joined,
+                                    src_lang=src_lang_snap,
+                                    tgt_lang=tgt_lang_snap,
+                                    done=False,
+                                )
+                            )
+
+                    refined = self.translator.refine_with_llm(
+                        clause_s,
+                        sl_s,
+                        tl_s,
+                        channel=ch_s,
+                        on_token=_on_tok,
+                    )
+                    if refined:
+                        parts[idx] = refined
+                    elif draft_s:
+                        self.translator._record_memory(
+                            channel=ch_s,
+                            src_lang=sl_s,
+                            tgt_lang=tl_s,
+                            src=clause_s,
+                            tgt=draft_s,
+                        )
+                final_tgt = " ".join(p for p in parts if p).strip()
+                bus_snap.publish(
+                    FinalRefineEvent(
+                        utt_id=utt_id_snap,
+                        channel=ch_snap,
+                        src=full_src_snap,
+                        tgt=final_tgt,
+                        src_lang=src_lang_snap,
+                        tgt_lang=tgt_lang_snap,
+                        done=True,
+                    )
+                )
+
+            threading.Thread(
+                target=_bg_refine_batch, name="mt-refine", daemon=True
+            ).start()
         if self.utt_t0:
             self.stats.utt_wall_ms = (time.perf_counter() - self.utt_t0) * 1000
         ft = " forced_trunc" if self._forced_truncation else ""
@@ -1630,7 +1709,14 @@ class DualTrackEngine:
                 sil_now = self._trailing_silence_sec()
                 if sil_now >= fast_sil:
                     td = getattr(self.arbiter, "_turn_detector", None)
-                    if td is not None and td.assess(self._last_partial_text).state == "complete":
+                    if (
+                        td is not None
+                        and td.assess(
+                            self._last_partial_text,
+                            force_src_lang=self.force_src_lang,
+                        ).state
+                        == "complete"
+                    ):
                         audio_fast = self.buf.asarray()
                         if audio_fast.size >= int(
                             float(getattr(config, "MIN_SPEECH_SEC", 0.55))
