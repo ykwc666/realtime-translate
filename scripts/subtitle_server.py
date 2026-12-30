@@ -34,7 +34,7 @@ _HTML = r"""<!DOCTYPE html>
 <head>
 <meta charset="utf-8"/>
 <meta name="viewport" content="width=device-width, initial-scale=1"/>
-<title>realtime-translate 实时双语对话</title>
+<title>BabelLive — 实时双语对话字幕</title>
 <style>
   :root {
     color-scheme: dark;
@@ -175,10 +175,10 @@ _HTML = r"""<!DOCTYPE html>
   }
 
   function renderPills(ready) {
-    var order = ["asr_online", "asr_2pass", "mt", "tts", "punct"];
-    var labels = { asr_online: "ASR", asr_2pass: "2pass", mt: "MT", tts: "TTS", punct: "标点" };
+    var order = ["asr_online", "asr_2pass", "mt", "llm", "tts", "punct", "aec"];
+    var labels = { asr_online: "ASR", asr_2pass: "2pass", mt: "MT", llm: "LLM", tts: "TTS", punct: "标点", aec: "AEC" };
     var html = '<span class="pill ' + connState + '"><span class="dot"></span>' +
-      (connState === "ready" ? "SSE 实时" : "轮询") + "</span>";
+      (connState === "ready" ? "BabelLive · SSE" : "BabelLive · 轮询") + "</span>";
     ready = ready || {};
     order.forEach(function (k) {
       if (!(k in ready)) return;
@@ -226,18 +226,35 @@ _HTML = r"""<!DOCTYPE html>
     btnPause.classList.toggle("active", paused);
     btnPause.textContent = paused ? "继续滚动" : "暂停滚动";
   };
-  searchEl.oninput = function () { if (lastState) apply(lastState); };
+  searchEl.oninput = function () {
+    var q = (searchEl.value || "").trim().toLowerCase();
+    if (!q) { if (lastState) apply(lastState); return; }
+    fetch("/api/history", { cache: "no-store" }).then(function (r) { return r.json(); }).then(function (d) {
+      var rows = (d.entries || []).filter(function (h) {
+        return ((h.src || h.zh || "") + " " + (h.tgt || h.en || "")).toLowerCase().indexOf(q) >= 0;
+      });
+      var html = rows.map(function (h) {
+        var ch = h.channel === "peer" ? "peer" : "me";
+        return '<div class="bubble ' + ch + '"><div class="meta"><span>' +
+          (ch === "peer" ? "对方" : "我") + '</span></div><div class="src">' +
+          esc(h.src || h.zh || "") + '</div><div class="tgt">' + esc(h.tgt || h.en || "") + '</div></div>';
+      }).join("");
+      feed.innerHTML = html || '<div style="color:#8b95a5;">未找到匹配字幕</div>';
+    }).catch(function () {});
+  };
   document.getElementById("btnExport").onclick = function () {
-    if (!lastState || !Array.isArray(lastState.history)) return;
-    var lines = lastState.history.slice().reverse().map(function (h) {
-      var who = h.channel === "peer" ? "[对方]" : "[我]";
-      return who + " " + (h.src || h.zh || "") + "\n  " + (h.tgt || h.en || "");
-    });
-    var blob = new Blob([lines.join("\n\n")], { type: "text/plain;charset=utf-8" });
-    var a = document.createElement("a");
-    a.href = URL.createObjectURL(blob);
-    a.download = "realtime-transcript.txt";
-    a.click();
+    fetch("/api/history", { cache: "no-store" }).then(function (r) { return r.json(); }).then(function (d) {
+      var items = d.entries || [];
+      var lines = items.map(function (h) {
+        var who = h.channel === "peer" ? "[对方]" : "[我]";
+        return who + " " + (h.src || h.zh || "") + "\n  " + (h.tgt || h.en || "");
+      });
+      var blob = new Blob([lines.join("\n\n")], { type: "text/plain;charset=utf-8" });
+      var a = document.createElement("a");
+      a.href = URL.createObjectURL(blob);
+      a.download = "babellive-transcript.txt";
+      a.click();
+    }).catch(function () {});
   };
 
   function toggleDrawer(id, onOpen) {
@@ -295,10 +312,21 @@ _HTML = r"""<!DOCTYPE html>
       .then(function (d) {
         var rs = d.replies || [];
         if (!rs.length) { out.textContent = "暂无建议"; return; }
-        out.innerHTML = rs.map(function (r) {
-          return '<div style="margin-bottom:8px;"><b>' + esc(r.style || "reply") + "</b><br/>" +
+        out.innerHTML = rs.map(function (r, idx) {
+          return '<div style="margin-bottom:8px;"><b>' + esc(r.style || "reply") + '</b> ' +
+            '<button class="btn" data-speak="' + idx + '" style="padding:1px 6px;font-size:11px;">播报</button><br/>' +
             esc(r.text || "") + "</div>";
         }).join("");
+        out.querySelectorAll("button[data-speak]").forEach(function (b) {
+          b.onclick = function () {
+            var item = rs[Number(b.getAttribute("data-speak"))];
+            if (!item || !item.text) return;
+            fetch("/api/copilot/speak", {
+              method: "POST", headers: { "Content-Type": "application/json" },
+              body: JSON.stringify({ text: item.text, lang: "en" })
+            });
+          };
+        });
       }).catch(function () { out.textContent = "Copilot 不可用"; });
   };
 
@@ -419,6 +447,11 @@ class _Handler(BaseHTTPRequestHandler):
             entries = gs.list_entries() if gs is not None else []
             self._send_json({"entries": entries})
             return
+        if route == "/api/history":
+            sw = self.subtitle_writer
+            entries = sw.get_full_history() if (sw is not None and hasattr(sw, "get_full_history")) else []
+            self._send_json({"entries": entries})
+            return
         self.send_error(404)
 
     def do_POST(self) -> None:  # noqa: N802
@@ -499,8 +532,12 @@ class _Handler(BaseHTTPRequestHandler):
         last_raw = ""
         try:
             while True:
+                if sw is not None and getattr(sw, "_closed", False):
+                    return
                 if sw is not None and hasattr(sw, "wait_for_update"):
                     ver, raw = sw.wait_for_update(last_ver, timeout=15.0)
+                    if getattr(sw, "_closed", False):
+                        return
                     if ver != last_ver:
                         last_ver = ver
                         self.wfile.write(f"data: {raw}\n\n".encode("utf-8"))
@@ -520,6 +557,11 @@ class _Handler(BaseHTTPRequestHandler):
                     time.sleep(0.15)
         except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError, OSError):
             return
+
+
+class _BabelLiveHTTPServer(ThreadingHTTPServer):
+    daemon_threads = True
+    allow_reuse_address = True
 
 
 def make_server(
@@ -545,7 +587,7 @@ def make_server(
             "speak_cb": speak_cb,
         },
     )
-    return ThreadingHTTPServer((host, port), cls)
+    return _BabelLiveHTTPServer((host, port), cls)
 
 
 def serve_in_thread(

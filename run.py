@@ -28,7 +28,7 @@ def _harden_stdio() -> None:
 def main(argv: list[str] | None = None) -> int:
     _harden_stdio()
     setup_env()
-    parser = argparse.ArgumentParser(description="中英半双工实时翻译（本地 CPU）")
+    parser = argparse.ArgumentParser(description="BabelLive — 全本地端侧实时双语互译系统（CPU）")
     parser.add_argument(
         "--mode",
         choices=["ptt", "vad", "file", "dualsim", "loopback", "duplex"],
@@ -143,6 +143,12 @@ def main(argv: list[str] | None = None) -> int:
         default="",
         help="将指定会话目录的 glossary_suggestions.json 合入术语表（术语飞轮）",
     )
+    parser.add_argument(
+        "--tts-route",
+        choices=["both", "peer_only", "off"],
+        default="both",
+        help="duplex 播报路由: both=双路播报, peer_only=仅播对方中文译文(防回声推荐), off=纯字幕",
+    )
     args = parser.parse_args(argv)
 
     if args.preset.strip():
@@ -253,14 +259,17 @@ def main(argv: list[str] | None = None) -> int:
     event_bus = EventBus()
     memory = DialogueMemory(max_turns=int(getattr(_cfg, "MT_CONTEXT_TURNS", 5)))
     glossary_store = GlossaryStore(getattr(_cfg, "GLOSSARY_PATH", None))
+    from app.mt_llm import create_copilot_llm_translator, create_llm_translator, is_hy_mt_model
+
     shared_llm = None
+    copilot_llm = None
     from pathlib import Path as _Path
 
     _gguf_exists = _Path(
         getattr(
             _cfg,
             "MT_LOCAL_GGUF_PATH",
-            _cfg.MODELS_DIR / "llm" / "qwen2.5-1.5b-instruct-q4_k_m.gguf",
+            _cfg.MODELS_DIR / "llm" / "HY-MT1.5-1.8B-Q4_K_M.gguf",
         )
     ).is_file()
     _env_llm = bool(
@@ -268,10 +277,18 @@ def main(argv: list[str] | None = None) -> int:
         or __import__("os").environ.get("OPENAI_BASE_URL")
     )
     if _gguf_exists or _env_llm or str(getattr(_cfg, "MT_ENGINE", "ct2")).lower() in ("llm", "hybrid"):
-        from app.mt_llm import create_llm_translator
-
         shared_llm = create_llm_translator()
-    copilot = MeetingCopilot(memory, glossary_store, llm_client=shared_llm)
+
+    _shared_name = str(
+        getattr(shared_llm, "model_path", None)
+        or getattr(getattr(shared_llm, "cfg", None), "model", "")
+        or ""
+    )
+    if shared_llm is not None and not is_hy_mt_model(_shared_name):
+        copilot_llm = shared_llm
+    else:
+        copilot_llm = create_copilot_llm_translator()
+    copilot = MeetingCopilot(memory, glossary_store, llm_client=copilot_llm)
     subtitle_writer = None
     subtitle_httpd = None
     pipe = None
@@ -285,8 +302,13 @@ def main(argv: list[str] | None = None) -> int:
             from scripts.subtitle_server import serve_in_thread
 
             def _speak_reply(text: str, lang: str = "en") -> None:
-                if pipe is not None and pipe.tts is not None:
-                    pipe.tts.speak(text, lang, save_wav=False)
+                import threading as _th
+
+                def _bg() -> None:
+                    if pipe is not None and pipe.tts is not None:
+                        pipe.tts.speak(text, lang, save_wav=False)
+
+                _th.Thread(target=_bg, name="copilot-speak", daemon=True).start()
 
             subtitle_httpd, _ = serve_in_thread(
                 state_path=subtitle_writer.path,
@@ -349,7 +371,7 @@ def main(argv: list[str] | None = None) -> int:
         elif args.mode == "loopback":
             pipe.run_loopback()
         elif args.mode == "duplex":
-            pipe.run_duplex()
+            pipe.run_duplex(tts_route=args.tts_route)
         else:
             pipe.run_ptt()
         return 0
@@ -358,6 +380,10 @@ def main(argv: list[str] | None = None) -> int:
             harvest.close()
         if pipe is not None:
             pipe.close()
+        if copilot_llm is not None and copilot_llm is not shared_llm:
+            closer = getattr(copilot_llm, "close", None)
+            if callable(closer):
+                closer()
         if subtitle_httpd is not None:
             try:
                 subtitle_httpd.shutdown()

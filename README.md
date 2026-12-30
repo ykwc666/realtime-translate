@@ -1,84 +1,63 @@
-# realtime-translate
+# BabelLive — 全本地端侧实时双语互译系统
 
-## 一、这是什么
+> 原仓库名 `realtime-translate`。神用语言建起巴别塔让人无法沟通，**BabelLive** 用全本地端侧 AI 在你的笔记本 CPU 上实时打破语言隔阂。
 
-**实时中英双人对话互译 + 会中 Copilot + 桌面透明悬浮字幕窗。**  
-全本地 CPU 离线开箱即用（默认 `Paraformer Online + SenseVoice 2pass + CT2 Opus-MT + Piper TTS`），并支持无缝接入本地/兼容 OpenAI 的小 LLM（`llama-server` / Ollama / 云端 BYOK）实现上下文翻译、术语表强约束与 ASR 同音纠错。
+## 一、核心架构（纯本地 · 纯 CPU · 零 API 依赖）
 
-### V2 架构五大代际升级
+- **听（ASR）**：`TEN-VAD` + 流式 `Paraformer Online` + 离线 `SenseVoice 2pass` 投机并行解码（`3+2` 核隔离，双通道共享同一份权重省 ~500MB RAM）
+- **译（大小模型双层协同）**：
+  - **快层（104ms）**：`CTranslate2 int8 Opus-MT` 负责简单短句快车道（Smart Router）、说话中途浅灰实时草稿与首屏乐观上屏；
+  - **精修层（965ms）**：托管官方 `llama.cpp` b13810 `llama-server.exe`（multi-ISA AVX2 + `--cache-reuse`）运行 **腾讯 `HY-MT1.5-1.8B-Q4_K_M`**（支持原生术语干预 + 5 轮双人上下文翻译，后台异步流式原地替换，不阻塞音频采集）；
+  - **Copilot 通用副驾**：懒启动 `Qwen3.5-0.8B-Q4_K_M` 负责 2 分钟实时摘要、3 条英文回复建议与会后智能纪要（`--post latest --summarize`）；
+  - **可选扩展**：预留标准 OpenAI-compatible 环境变量接口（`RT_LLM_BASE_URL` / `RT_LLM_MODEL`），断网自动回退本地模型。
+- **说（TTS）**：离线 `Piper` 持久音频流 + 独立 `LOOPBACK_MUTE_ON_TTS` 环回防自听 + `--tts-route peer_only|both|off`
+- **产品形态**：原生置顶透明鼠标穿透悬浮字幕窗（`Ctrl+Shift+T` 全局热键解锁）+ 浏览器双人对话气泡页（SSE `<5ms` 推流 + `/api/history` 全量搜索/导出 + 动态术语表 + Copilot 播报）
 
-1. **渐进并行启动（4.1s 可开口）**：主线程只加载 Online Paraformer，SenseVoice 2pass / MT / TTS / 标点全部后台线程池并行预热，并通过 `app/event_bus.py` 广播就绪状态；同时拆解 `app/asr_obs.py` 与 `app/speculator.py` 并引入 YAML 场景预设（`presets/`）。
-2. **真双通道全双工 + SSE 推屏 + 双声道说话人分离 + 软件 AEC**：
-   - 修复 `duplex` 模式下我方/对方字幕互踩与中英颠倒 bug，改为左右对话气泡 UI + `<5ms` SSE `/events` 实时推送（移除热路径 `os.fsync()`）；
-   - `duplex` 模式同步录制立体声 `duplex_raw.wav`（左声道 `[我]` / 右声道 `[对方]`），会后重译零算力成本精准分离说话人；
-   - 新增轻量级 NLMS 软件回声消除器（`app/aec.py`，`MIC_AEC_ENABLED`）。
-3. **双层上下文翻译引擎 + 动态术语表**：
-   - `app/context_memory.py` 维护双人 5 轮滑窗上下文；
-   - `app/glossary.py` + `GET/POST/DELETE /api/glossary` 支持会中实时增删术语；
-   - `app/mt_llm.py` 支持 `--mt-engine ct2|llm|hybrid`（`hybrid` 先出 CT2 极速初稿再用 LLM 流式精修，超时/断网无感回退 CT2）。
-4. **语义断句（Smart-Turn）+ 视觉流式草稿译文**：
-   - `app/semantic_endpoint.py`（`--semantic-turn` / 预设启用）：高置信完整句 `0.25s` 快切，未完句自动延长等待防误切；
-   - `app/stream_mt.py`：视觉字幕层实时推送浅灰斜体草稿译文，TTS 语音层仍只在句尾定稿播报，互不干扰。
-5. **桌面置顶透明悬浮窗 + 会中 Copilot & 术语飞轮**：
-   - `start_overlay.bat`（`app/overlay_ui.py`）：原生 `tkinter` + Win32 置顶/半透明/鼠标穿透悬浮条，零额外依赖；
-   - `app/meeting_copilot.py`：一键「总结过去 2 分钟」与「生成 3 条英文回复建议」；
-   - 会后 `run.py --post latest --summarize` 生成 `summary.md` + `glossary_suggestions.json`，再经 `--apply-glossary <session_dir>` 自动反哺术语表形成数据飞轮。
+### 5 路端侧翻译模型真机对比（Ryzen 7 4800H 纯 CPU，同一套 18 句）
+
+| 模型 | 体积 | 启动 | 翻译 P50 | 翻译 P90 | 定位 |
+|---|---:|---:|---:|---:|---|
+| **Opus-MT (CT2)** | 78MB×2 | `0.6s` | **`104 ms`** | **`181 ms`** | 快层初稿 / 短句路由 |
+| **HY-MT1.5-1.8B（默认精修）** | 1081MB | `2.2s` | **`965 ms`** | `2,346 ms` | **纯翻译质量全场第一** |
+| **Qwen3.5-0.8B（默认 Copilot）** | **508MB** | `2.0s` | `1,297 ms` | **`1,807 ms`** | 2 分钟总结 `4.7s` 精准 JSON |
+| Qwen2.5-1.5B | 1066MB | `1.8s` | `1,202 ms` | `2,559 ms` | 过渡基线 |
+| Qwen3.5-2B | 1222MB | `2.4s` | `3,008 ms` | `4,678 ms` | 过慢，长句易串台 |
 
 ---
 
 ## 二、快速启动
 
-### 1）一键桌面透明悬浮字幕（推荐）
+### 1）一键桌面透明悬浮字幕（推荐 · 零回声）
 
-双击 `start_overlay.bat`，或运行：
-
-```bat
-cd /d D:\xuanjian\realtime-translate
-.venv\Scripts\python.exe run.py --mode duplex --subtitle-serve --overlay --preset call_low_latency
-```
-
-### 2）实时双语对话气泡页（浏览器）
+双击 [start_overlay.bat](start_overlay.bat)，或运行：
 
 ```bat
 cd /d D:\xuanjian\realtime-translate
-.venv\Scripts\python.exe run.py --mode vad --subtitle-serve
+.venv\Scripts\python.exe run.py --mode duplex --subtitle-serve --overlay --preset local_hymt_hybrid --tts-route peer_only
 ```
 
-浏览器打开 <http://127.0.0.1:8765/> 。顶部可查看各模块实时就绪状态、搜索字幕、暂停滚动、一键导出双语稿、打开「动态术语表」与「Copilot」。
+- 悬浮窗点击「穿透:关」开启鼠标穿透后，按 **`Ctrl+Shift+T`** 随时解锁。
+- 浏览器访问 <http://127.0.0.1:8765/> 查看双人对话气泡、全量搜索/导出、动态术语表与 Copilot。
 
-### 3）开启上下文 LLM / 混合翻译引擎
+### 2）切换翻译 + Copilot 同模预设（Qwen3.5-0.8B）
 
 ```bat
-set RT_LLM_BASE_URL=http://127.0.0.1:11434/v1
-set RT_LLM_MODEL=qwen2.5:1.5b
-.venv\Scripts\python.exe run.py --mode duplex --subtitle-serve --mt-engine hybrid --semantic-turn
+.venv\Scripts\python.exe run.py --mode duplex --subtitle-serve --overlay --preset local_llm_hybrid --tts-route peer_only
 ```
 
-### 4）会后重译 + 纪要 + 术语飞轮
+### 3）会后重译 + 纪要 + 术语飞轮
 
 ```bat
-cd /d D:\xuanjian\realtime-translate
 .venv\Scripts\python.exe run.py --post latest --summarize
 .venv\Scripts\python.exe run.py --apply-glossary data\sessions\<id>
 ```
 
-产物：`transcript.md`（双声道自动带 `**[我]**` / `**[对方]**`）、`transcript.srt`、`transcript.jsonl`、`report.json`、`summary.md`、`glossary_suggestions.json`。覆盖前自动留档 `.bak`。
+双工会话采用 **O(1)/块独立双轨录音**（`mic_raw.wav` + `peer_raw.wav` + `peer_offset_sec`），会后零算力成本精准分离 `**[我]**` / `**[对方]**`。
 
-### 5）离线 wav 回放与场景预设
-
-```bat
-.venv\Scripts\python.exe run.py --mode file --file 路径.wav --no-tts
-.venv\Scripts\python.exe run.py --mode dualsim --file 路径.wav --no-tts --preset meeting_high_acc
-```
-
----
-
-## 三、开发与测试
+### 4）模型准备与测试
 
 ```bat
-cd /d D:\xuanjian\realtime-translate
+.venv\Scripts\python.exe scripts\download_local_llm.py --model hy-mt1.5-1.8b
+.venv\Scripts\python.exe scripts\download_local_llm.py --model qwen3.5-0.8b
 .venv\Scripts\python.exe -m pytest -q
-.venv\Scripts\python.exe scripts\ab_mt_ct2_vs_llm.py --engines ct2,hybrid
 ```
-
-默认参数严格保持与冻结基线 [docs/KPI_FREEZE_DIALOGUE_V2.md](docs/KPI_FREEZE_DIALOGUE_V2.md) 兼容（`MT_ENGINE="ct2"`、`MIC_AEC_ENABLED=False`、`ENDPOINT_SEMANTIC_ENABLED=False`），新能力通过 CLI 参数或 `presets/*.yaml` 按需开启。

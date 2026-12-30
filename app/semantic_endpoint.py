@@ -1,8 +1,4 @@
-"""语义完整性端点检测器（Smart-Turn 可插拔架构）。
-
-支持两种后端：
-1. 可选 ONNX 模型（models/smart_turn.onnx 存在时自动挂载钩子）；
-2. 内置 <1ms 中英句法/语用完整性评分器，泛化取代单一「星期白名单」。
+"""语义完整性端点检测器（中英句法/语用完整性快速评估）。
 
 默认由 config.ENDPOINT_SEMANTIC_ENABLED 控制开关（False 保持 V2 冻结口径）。
 """
@@ -233,6 +229,5 @@ class SemanticTurnDetector:
             )
         if core.endswith((",", ";", ":")):
             return TurnAssessment(0.25, "incomplete", self._hold, "en_open_comma")
-        if len(words) >= 5:
-            return TurnAssessment(0.8, "complete", self._fast, "en_closed_clause")
+        # 不再用粗暴的 len(words) >= 5 判完整，防止英文句中换气被砍成残句
         return TurnAssessment(0.55, "uncertain", self._normal, "en_neutral")

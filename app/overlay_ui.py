@@ -1,7 +1,9 @@
-"""桌面置顶透明悬浮字幕窗（原生 tkinter + Win32 鼠标穿透，零额外依赖）。
+"""BabelLive 桌面置顶透明悬浮字幕窗（原生 tkinter + Win32 全局热键鼠标穿透，零额外依赖）。
 
-- OverlayViewModel: 纯无头视图模型，100% 可单测
-- OverlayApp: 置顶半透明无边框拖动窗，订阅本地 SSE /events 或内存快照
+特性：
+- 绕过系统代理直连本机 SSE /events（修复开 Clash/代理时卡在“连接中”）
+- Win32 全局热键 Ctrl+Shift+T 随时切换/解锁鼠标穿透（彻底消除锁死风险）
+- 动态 wraplength 自动换行 + 独立可关闭 Copilot 卡片（展示摘要或全部 3 条回复）
 """
 from __future__ import annotations
 
@@ -12,17 +14,26 @@ import urllib.request
 from dataclasses import dataclass, field
 from typing import Any
 
+# 本机回环专用 opener：绝不走 Windows 系统代理
+_LOCAL_OPENER = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+
+
+def _local_open(req_or_url: str | urllib.request.Request, timeout: float = 10.0):
+    return _LOCAL_OPENER.open(req_or_url, timeout=timeout)
+
 
 @dataclass
 class OverlayViewModel:
-    opacity: float = 0.88
-    font_size: int = 18
+    opacity: float = 0.90
+    font_size: int = 16
     click_through: bool = False
     controls_open: bool = False
     me_text: str = ""
     me_sub: str = ""
     peer_text: str = ""
     peer_sub: str = ""
+    copilot_title: str = ""
+    copilot_text: str = ""
     live_channel: str = ""
     status_line: str = "就绪"
     ready: dict[str, str] = field(default_factory=dict)
@@ -92,10 +103,7 @@ def _set_win32_click_through(hwnd: int, enabled: bool) -> bool:
         WS_EX_TRANSPARENT = 0x00000020
         user32 = ctypes.windll.user32
         style = user32.GetWindowLongW(hwnd, GWL_EXSTYLE)
-        if enabled:
-            new_style = style | WS_EX_LAYERED | WS_EX_TRANSPARENT
-        else:
-            new_style = style & ~WS_EX_TRANSPARENT
+        new_style = (style | WS_EX_LAYERED | WS_EX_TRANSPARENT) if enabled else (style & ~WS_EX_TRANSPARENT)
         user32.SetWindowLongW(hwnd, GWL_EXSTYLE, new_style)
         return True
     except Exception:  # noqa: BLE001
@@ -103,7 +111,7 @@ def _set_win32_click_through(hwnd: int, enabled: bool) -> bool:
 
 
 class OverlayApp:
-    """原生置顶透明悬浮字幕条，默认连接 http://127.0.0.1:8765/events。"""
+    """BabelLive 原生置顶透明悬浮字幕条，默认直连 http://127.0.0.1:8765/events。"""
 
     def __init__(self, server_url: str = "http://127.0.0.1:8765") -> None:
         self.server_url = server_url.rstrip("/")
@@ -116,51 +124,119 @@ class OverlayApp:
         import tkinter as tk
 
         root = tk.Tk()
-        root.title("realtime-translate overlay")
+        root.title("BabelLive Overlay")
         root.overrideredirect(True)
         root.attributes("-topmost", True)
         root.attributes("-alpha", self.vm.opacity)
         root.configure(bg="#0e1218")
         sw = root.winfo_screenwidth()
         sh = root.winfo_screenheight()
-        w, h = min(900, int(sw * 0.72)), 148
+        w, h = min(920, int(sw * 0.74)), 220
+        wrap_w = max(320, w - 36)
         root.geometry(f"{w}x{h}+{(sw - w) // 2}+{sh - h - 72}")
 
-        header = tk.Frame(root, bg="#161c26", height=24)
+        header = tk.Frame(root, bg="#161c26", height=26)
         header.pack(fill="x")
         lbl_status = tk.Label(
-            header, text="realtime-translate · 连接中", fg="#9ca3af", bg="#161c26", font=("Microsoft YaHei", 9)
+            header,
+            text="BabelLive · 连接中",
+            fg="#9ca3af",
+            bg="#161c26",
+            font=("Microsoft YaHei", 9),
         )
         lbl_status.pack(side="left", padx=8)
 
         def _toggle_ct() -> None:
             on = self.vm.toggle_click_through()
             _set_win32_click_through(root.winfo_id(), on)
-            btn_ct.config(text="穿透:开" if on else "穿透:关")
+            btn_ct.config(text="穿透:开(Ctrl+Shift+T解锁)" if on else "穿透:关")
+            lbl_status.config(
+                text=f"BabelLive · {'穿透中 (Ctrl+Shift+T 解锁)' if on else self.vm.status_line}"
+            )
+
+        # 独立 Copilot 浮层卡片（绝不覆写对方字幕）
+        copilot_frame = tk.Frame(root, bg="#182233", bd=1, relief="solid")
+        cp_head = tk.Frame(copilot_frame, bg="#182233")
+        cp_head.pack(fill="x", padx=6, pady=(4, 0))
+        lbl_cp_title = tk.Label(
+            cp_head, text="Copilot", fg="#93c5fd", bg="#182233", font=("Microsoft YaHei", 9, "bold")
+        )
+        lbl_cp_title.pack(side="left")
+        tk.Button(
+            cp_head,
+            text="关闭",
+            command=copilot_frame.pack_forget,
+            bg="#182233",
+            fg="#9ca3af",
+            bd=0,
+            font=("Microsoft YaHei", 8),
+        ).pack(side="right")
+        lbl_cp_body = tk.Label(
+            copilot_frame,
+            text="",
+            fg="#e5e7eb",
+            bg="#182233",
+            anchor="w",
+            justify="left",
+            wraplength=wrap_w - 20,
+            font=("Microsoft YaHei", 10),
+        )
+        lbl_cp_body.pack(fill="x", padx=8, pady=(2, 6))
+
+        def _show_copilot(title: str, body_txt: str) -> None:
+            self.vm.copilot_title = title
+            self.vm.copilot_text = body_txt
+            lbl_cp_title.config(text=title)
+            lbl_cp_body.config(text=body_txt)
+            copilot_frame.pack(fill="x", padx=12, pady=(4, 0), before=body)
 
         def _post_copilot(ep: str) -> None:
             def _worker() -> None:
                 try:
-                    req = urllib.request.Request(f"{self.server_url}{ep}", method="POST", data=b"{}", headers={"Content-Type": "application/json"})
-                    with urllib.request.urlopen(req, timeout=8.0) as resp:
+                    req = urllib.request.Request(
+                        f"{self.server_url}{ep}",
+                        method="POST",
+                        data=b"{}",
+                        headers={"Content-Type": "application/json"},
+                    )
+                    with _local_open(req, timeout=22.0) as resp:
                         data = json.loads(resp.read().decode("utf-8"))
                     if "summary" in data:
-                        txt = str(data.get("summary") or "")
+                        title = "BabelLive · 2 分钟摘要"
+                        txt = str(data.get("summary") or "暂无内容")
                     else:
+                        title = "BabelLive · 3 条英文回复建议"
                         rs = data.get("replies") or []
-                        txt = rs[0]["text"] if rs else "暂无建议"
-                    root.after(0, lambda t=txt: lbl_peer_sub.config(text=t))
+                        txt = (
+                            "\n".join(f"[{r.get('style', 'reply')}] {r.get('text', '')}" for r in rs)
+                            if rs
+                            else "暂无建议"
+                        )
+                    root.after(0, lambda ti=title, t=txt: _show_copilot(ti, t))
                 except Exception as exc:  # noqa: BLE001
-                    root.after(0, lambda e=exc: lbl_status.config(text=f"Copilot失败: {e}"))
+                    root.after(0, lambda e=exc: lbl_status.config(text=f"BabelLive · Copilot失败: {e}"))
 
             threading.Thread(target=_worker, daemon=True).start()
 
-        btn_quit = tk.Button(header, text="×", command=root.destroy, bg="#161c26", fg="#f87171", bd=0)
-        btn_quit.pack(side="right", padx=6)
-        btn_rep = tk.Button(header, text="3回复", command=lambda: _post_copilot("/api/copilot/replies"), bg="#161c26", fg="#93c5fd", bd=0)
-        btn_rep.pack(side="right", padx=4)
-        btn_sum = tk.Button(header, text="总结2m", command=lambda: _post_copilot("/api/copilot/summary"), bg="#161c26", fg="#93c5fd", bd=0)
-        btn_sum.pack(side="right", padx=4)
+        tk.Button(header, text="×", command=root.destroy, bg="#161c26", fg="#f87171", bd=0).pack(
+            side="right", padx=6
+        )
+        tk.Button(
+            header,
+            text="3回复",
+            command=lambda: _post_copilot("/api/copilot/replies"),
+            bg="#161c26",
+            fg="#93c5fd",
+            bd=0,
+        ).pack(side="right", padx=4)
+        tk.Button(
+            header,
+            text="总结2m",
+            command=lambda: _post_copilot("/api/copilot/summary"),
+            bg="#161c26",
+            fg="#93c5fd",
+            bd=0,
+        ).pack(side="right", padx=4)
         btn_ct = tk.Button(header, text="穿透:关", command=_toggle_ct, bg="#161c26", fg="#d1d5db", bd=0)
         btn_ct.pack(side="right", padx=4)
 
@@ -178,26 +254,91 @@ class OverlayApp:
 
         body = tk.Frame(root, bg="#0e1218")
         body.pack(fill="both", expand=True, padx=14, pady=6)
-        lbl_peer = tk.Label(body, text="", fg="#e5e7eb", bg="#0e1218", anchor="w", justify="left", font=("Microsoft YaHei", 14, "bold"))
+        lbl_peer = tk.Label(
+            body,
+            text="",
+            fg="#e5e7eb",
+            bg="#0e1218",
+            anchor="w",
+            justify="left",
+            wraplength=wrap_w,
+            font=("Microsoft YaHei", 13, "bold"),
+        )
         lbl_peer.pack(fill="x")
-        lbl_peer_sub = tk.Label(body, text="", fg="#93c5fd", bg="#0e1218", anchor="w", justify="left", font=("Microsoft YaHei", 12))
+        lbl_peer_sub = tk.Label(
+            body,
+            text="",
+            fg="#93c5fd",
+            bg="#0e1218",
+            anchor="w",
+            justify="left",
+            wraplength=wrap_w,
+            font=("Microsoft YaHei", 11),
+        )
         lbl_peer_sub.pack(fill="x")
-        lbl_me = tk.Label(body, text="", fg="#ffffff", bg="#0e1218", anchor="e", justify="right", font=("Microsoft YaHei", 14, "bold"))
+        lbl_me = tk.Label(
+            body,
+            text="",
+            fg="#ffffff",
+            bg="#0e1218",
+            anchor="e",
+            justify="right",
+            wraplength=wrap_w,
+            font=("Microsoft YaHei", 13, "bold"),
+        )
         lbl_me.pack(fill="x", pady=(6, 0))
-        lbl_me_sub = tk.Label(body, text="", fg="#a7f3d0", bg="#0e1218", anchor="e", justify="right", font=("Microsoft YaHei", 12))
+        lbl_me_sub = tk.Label(
+            body,
+            text="",
+            fg="#a7f3d0",
+            bg="#0e1218",
+            anchor="e",
+            justify="right",
+            wraplength=wrap_w,
+            font=("Microsoft YaHei", 11),
+        )
         lbl_me_sub.pack(fill="x")
 
         def _refresh_ui() -> None:
-            lbl_status.config(text=f"realtime-translate · {self.vm.status_line}")
+            if not self.vm.click_through:
+                lbl_status.config(text=f"BabelLive · {self.vm.status_line}")
             lbl_peer.config(text=f"[对方] {self.vm.peer_text}" if self.vm.peer_text else "")
             lbl_peer_sub.config(text=self.vm.peer_sub)
             lbl_me.config(text=f"[我] {self.vm.me_text}" if self.vm.me_text else "")
             lbl_me_sub.config(text=self.vm.me_sub)
 
+        # 注册 Win32 全局热键 Ctrl+Shift+T 解锁/切换穿透（轮询 PeekMessageW，绝不阻塞 Tk）
+        hotkey_ok = False
+        if sys.platform == "win32":
+            try:
+                import ctypes
+                from ctypes import wintypes
+
+                user32 = ctypes.windll.user32
+                MOD_CONTROL = 0x0002
+                MOD_SHIFT = 0x0004
+                WM_HOTKEY = 0x0312
+                PM_REMOVE = 0x0001
+                hotkey_ok = bool(user32.RegisterHotKey(None, 1, MOD_CONTROL | MOD_SHIFT, ord("T")))
+                msg = wintypes.MSG()
+
+                def _poll_hotkey() -> None:
+                    if self._stop.is_set():
+                        return
+                    while user32.PeekMessageW(ctypes.byref(msg), None, WM_HOTKEY, WM_HOTKEY, PM_REMOVE):
+                        if msg.message == WM_HOTKEY and msg.wParam == 1:
+                            _toggle_ct()
+                    root.after(120, _poll_hotkey)
+
+                if hotkey_ok:
+                    root.after(120, _poll_hotkey)
+            except Exception:  # noqa: BLE001
+                hotkey_ok = False
+
         def _listen_sse() -> None:
             while not self._stop.is_set():
                 try:
-                    with urllib.request.urlopen(f"{self.server_url}/events", timeout=20.0) as resp:
+                    with _local_open(f"{self.server_url}/events", timeout=20.0) as resp:
                         for raw in resp:
                             if self._stop.is_set():
                                 return
@@ -216,6 +357,13 @@ class OverlayApp:
             root.mainloop()
         finally:
             self._stop.set()
+            if hotkey_ok and sys.platform == "win32":
+                try:
+                    import ctypes
+
+                    ctypes.windll.user32.UnregisterHotKey(None, 1)
+                except Exception:  # noqa: BLE001
+                    pass
 
 
 def start_overlay_in_thread(server_url: str = "http://127.0.0.1:8765") -> threading.Thread:
