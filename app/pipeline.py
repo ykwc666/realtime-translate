@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import threading
 import time
+from concurrent.futures import Future, ThreadPoolExecutor
 from dataclasses import dataclass
 
 import numpy as np
@@ -10,6 +11,7 @@ from . import config
 from .asr_stream import StreamingAsr
 from .audio_io import LoopbackStream, MicStream, list_loopback_devices, load_wav, record_until_enter
 from .dual_track import DualTrackEngine
+from .event_bus import EventBus, ReadyStatusEvent
 from .translate import Translator
 from .tts_play import TtsPlayer
 from .vad_stream import segment_audio
@@ -60,13 +62,25 @@ class TranslatePipeline:
         process_t0: float | None = None,
         tts_warmup_langs: tuple[str, ...] | None = None,
         tts_preload_bg_langs: tuple[str, ...] = (),
+        event_bus: EventBus | None = None,
+        progressive_boot: bool | None = None,
     ) -> None:  # noqa: ANN001
+        if progressive_boot is None:
+            progressive_boot = bool(getattr(config, "PROGRESSIVE_BOOT", False))
+        self.progressive_boot = bool(progressive_boot)
+        self.event_bus = event_bus or EventBus()
+        self._boot_pool: ThreadPoolExecutor | None = None
+        self._boot_futures: list[Future] = []
+        self._boot_done = threading.Event()
         print(
-            f"加载模型中（CPU）ASR={config.ASR_BACKEND} MT={config.MT_BACKEND} …"
+            f"加载模型中（CPU）ASR={config.ASR_BACKEND} MT={config.MT_BACKEND} "
+            f"progressive={self.progressive_boot}…"
         )
         t0 = time.perf_counter()
-        self.asr = StreamingAsr()
-        self.translator = Translator()
+        self._emit_ready("asr_online", "loading")
+        self.asr = StreamingAsr(lazy_2pass=self.progressive_boot)
+        self._emit_ready("asr_online", "ready", (time.perf_counter() - t0) * 1000.0)
+        self.translator = Translator(lazy_init=self.progressive_boot)
         self.tts = TtsPlayer() if enable_tts else None
         # 可选 HarvestWriter（仅旁路；见 app/harvest.py）
         self.harvest = harvest
@@ -76,33 +90,37 @@ class TranslatePipeline:
         self.session_recorder = session_recorder
         # 双语字幕旁路（见 app/subtitle.py）；默认 None → 热路径零开销
         self.subtitle_writer = subtitle_writer
-        if self.tts:
-            if self.tts.output_device is not None:
-                print(f"TTS 输出设备 index={self.tts.output_device}")
-            else:
-                print("TTS 输出设备=系统默认（可用 TTS_OUTPUT_DEVICE_NAME 与环回分离）")
-            langs = tts_warmup_langs if tts_warmup_langs is not None else ("zh", "en")
-            label = "+".join(langs) if langs else "none"
-            print(f"TTS 预热（{label}）…")
-            costs = self.tts.warmup(langs)
-            parts = [f"{k}={costs.get(k, 0):.0f}ms" for k in langs if k in costs]
-            print(f"TTS 预热完成 {' '.join(parts)}")
-            # 方向按内容检测时：同步只热主音色，另一侧后台预载，
-            # 避免首播路径上同步 _load 卡 ~7s（CURSOR_PROMPT_MEASURE_PROTOCOL）
-            if tts_preload_bg_langs:
+        langs = tts_warmup_langs if tts_warmup_langs is not None else ("zh", "en")
+
+        if self.progressive_boot:
+            self._start_progressive_warmup(
+                langs=langs,
+                tts_preload_bg_langs=tts_preload_bg_langs,
+            )
+            now = time.perf_counter()
+            ready_sec = now - t0
+            print(
+                f"[boot] 可开口就绪 {ready_sec:.1f}s（其余组件后台并行预热中）",
+                flush=True,
+            )
+            if process_t0 is not None:
+                dep = t0 - process_t0
+                total = now - process_t0
                 print(
-                    f"TTS 后台预载 {'+'.join(tts_preload_bg_langs)}…",
+                    f"[boot] 依赖导入 {dep:.1f}s | 可开口初始化 {ready_sec:.1f}s | 进程总 {total:.1f}s",
                     flush=True,
                 )
-                self.tts.preload_background(tuple(tts_preload_bg_langs))
-        # ASR/MT tiny warmup（避开 TM 命中句，确保 CT2 两边都热）
-        _ = self.translator.translate("你好，世界")
-        _ = self.translator.translate("hello world")
-        if bool(getattr(config, "ASR_PUNCT_DISPLAY", False)):
-            from .punct import add_punctuation, punct_available
+            print("优化记录见 docs/OPTIMIZATION_LOG.md ；测速: python scripts/bench.py --tag ...")
+            return
 
-            if punct_available():
-                add_punctuation("你好")  # lazy-load OfflinePunctuation
+        if self.tts:
+            self._warmup_tts_sync(langs, tts_preload_bg_langs)
+        else:
+            self._emit_ready("tts", "skipped")
+        self._emit_ready("asr_2pass", "ready" if getattr(self.asr, "_2pass", False) else "skipped")
+        self._warmup_mt_sync()
+        self._warmup_punct_sync()
+        self._boot_done.set()
         now = time.perf_counter()
         print(f"模型就绪，用时 {(now - t0):.1f}s")
         if process_t0 is not None:
@@ -114,6 +132,142 @@ class TranslatePipeline:
                 flush=True,
             )
         print("优化记录见 docs/OPTIMIZATION_LOG.md ；测速: python scripts/bench.py --tag ...")
+
+    def _emit_ready(
+        self,
+        component: str,
+        status: str,
+        ms: float | None = None,
+        detail: str = "",
+    ) -> None:
+        self.event_bus.publish(
+            ReadyStatusEvent(component=component, status=status, ms=ms, detail=detail)
+        )
+
+    def _warmup_tts_sync(
+        self,
+        langs: tuple[str, ...],
+        tts_preload_bg_langs: tuple[str, ...] = (),
+    ) -> None:
+        if not self.tts:
+            self._emit_ready("tts", "skipped")
+            return
+        t0 = time.perf_counter()
+        self._emit_ready("tts", "loading")
+        try:
+            if self.tts.output_device is not None:
+                print(f"TTS 输出设备 index={self.tts.output_device}")
+            else:
+                print("TTS 输出设备=系统默认（可用 TTS_OUTPUT_DEVICE_NAME 与环回分离）")
+            label = "+".join(langs) if langs else "none"
+            print(f"TTS 预热（{label}）…", flush=True)
+            costs = self.tts.warmup(langs)
+            parts = [f"{k}={costs.get(k, 0):.0f}ms" for k in langs if k in costs]
+            print(f"TTS 预热完成 {' '.join(parts)}", flush=True)
+            if tts_preload_bg_langs:
+                print(
+                    f"TTS 后台预载 {'+'.join(tts_preload_bg_langs)}…",
+                    flush=True,
+                )
+                self.tts.preload_background(tuple(tts_preload_bg_langs))
+            self._emit_ready("tts", "ready", (time.perf_counter() - t0) * 1000.0)
+        except Exception as exc:  # noqa: BLE001
+            self._emit_ready("tts", "error", (time.perf_counter() - t0) * 1000.0, str(exc))
+            print(f"[boot] TTS 预热失败: {exc}", flush=True)
+
+    def _warmup_mt_sync(self) -> None:
+        t0 = time.perf_counter()
+        self._emit_ready("mt", "loading")
+        try:
+            # ASR/MT tiny warmup（避开 TM 命中句，确保 CT2 两边都热）
+            if hasattr(self.translator, "wait_ready"):
+                self.translator.wait_ready(timeout=60.0)
+            _ = self.translator.translate("你好，世界")
+            _ = self.translator.translate("hello world")
+            self._emit_ready("mt", "ready", (time.perf_counter() - t0) * 1000.0)
+        except Exception as exc:  # noqa: BLE001
+            self._emit_ready("mt", "error", (time.perf_counter() - t0) * 1000.0, str(exc))
+            print(f"[boot] MT 预热失败: {exc}", flush=True)
+
+    def _warmup_punct_sync(self) -> None:
+        if not bool(getattr(config, "ASR_PUNCT_DISPLAY", False)):
+            self._emit_ready("punct", "skipped")
+            return
+        t0 = time.perf_counter()
+        self._emit_ready("punct", "loading")
+        try:
+            from .punct import add_punctuation, punct_available
+
+            if punct_available():
+                add_punctuation("你好")  # lazy-load OfflinePunctuation
+                self._emit_ready("punct", "ready", (time.perf_counter() - t0) * 1000.0)
+            else:
+                self._emit_ready("punct", "skipped")
+        except Exception as exc:  # noqa: BLE001
+            self._emit_ready("punct", "error", (time.perf_counter() - t0) * 1000.0, str(exc))
+            print(f"[boot] punct 预热失败: {exc}", flush=True)
+
+    def _start_progressive_warmup(
+        self,
+        *,
+        langs: tuple[str, ...],
+        tts_preload_bg_langs: tuple[str, ...] = (),
+    ) -> None:
+        self._boot_pool = ThreadPoolExecutor(max_workers=4, thread_name_prefix="boot")
+
+        def _load_2pass() -> None:
+            t0 = time.perf_counter()
+            if hasattr(self.asr, "start_2pass_load"):
+                self._emit_ready("asr_2pass", "loading")
+                self.asr.start_2pass_load(
+                    on_status=lambda st, ms, detail: self._emit_ready(
+                        "asr_2pass", st, ms, detail
+                    )
+                )
+                self.asr.wait_2pass_ready(timeout=60.0)
+            else:
+                self._emit_ready(
+                    "asr_2pass",
+                    "ready" if getattr(self.asr, "_2pass", False) else "skipped",
+                    (time.perf_counter() - t0) * 1000.0,
+                )
+
+        def _load_mt() -> None:
+            if hasattr(self.translator, "start_async_init"):
+                self._emit_ready("mt", "loading")
+                self.translator.start_async_init()
+            self._warmup_mt_sync()
+
+        def _load_tts() -> None:
+            self._warmup_tts_sync(langs, tts_preload_bg_langs)
+
+        def _load_punct() -> None:
+            self._warmup_punct_sync()
+
+        self._boot_futures = [
+            self._boot_pool.submit(_load_2pass),
+            self._boot_pool.submit(_load_mt),
+            self._boot_pool.submit(_load_tts),
+            self._boot_pool.submit(_load_punct),
+        ]
+
+        def _mark_done() -> None:
+            for f in list(self._boot_futures):
+                try:
+                    f.result()
+                except Exception as exc:  # noqa: BLE001
+                    print(f"[boot] background task error: {exc}", flush=True)
+            self._boot_done.set()
+            print("[boot] 全部后台组件预热完成", flush=True)
+
+        threading.Thread(target=_mark_done, name="boot-monitor", daemon=True).start()
+
+    def wait_all_ready(self, timeout: float = 120.0) -> bool:
+        """等待所有后台并行预热任务完成（离线模式/测试用）。"""
+        ok = self._boot_done.wait(timeout=timeout)
+        if ok:
+            self._wait_tts_preload()
+        return ok
 
     def _wait_tts_preload(self) -> None:
         """开口前等后台音色预载完，避免首句 speak 路径同步加载。"""
@@ -137,8 +291,16 @@ class TranslatePipeline:
             self.mic_probe.attach_engine(engine)
         if self.subtitle_writer is not None:
             engine.subtitle_writer = self.subtitle_writer
+        engine.event_bus = self.event_bus
 
     def close(self) -> None:
+        pool = getattr(self, "_boot_pool", None)
+        if pool is not None:
+            self._boot_pool = None
+            try:
+                pool.shutdown(wait=False)
+            except Exception:  # noqa: BLE001
+                pass
         if self.session_recorder is not None:
             try:
                 self.session_recorder.close()
@@ -191,6 +353,7 @@ class TranslatePipeline:
         )
 
     def run_file(self, path: str, play: bool = True) -> list[TurnResult]:
+        self.wait_all_ready(timeout=120.0)
         self._wait_tts_preload()
         audio = load_wav(path)
         segs = segment_audio(audio)
@@ -386,6 +549,7 @@ class TranslatePipeline:
 
     def run_dualsim(self, path: str, play: bool = False) -> list:
         """离线双轨仿真：将 wav 分块喂入（无麦）。"""
+        self.wait_all_ready(timeout=120.0)
         self._wait_tts_preload()
         audio = load_wav(path)
         block = int(config.SAMPLE_RATE * 0.1)

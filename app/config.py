@@ -240,6 +240,7 @@ PIPER_VOICE_ZH = PIPER_DIR / "zh_CN-huayan-medium.onnx"
 PIPER_VOICE_EN = PIPER_DIR / "en_US-lessac-medium.onnx"
 
 DEVICE = "cpu"
+PROGRESSIVE_BOOT = True
 
 
 def setup_env() -> None:

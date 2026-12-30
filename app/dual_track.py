@@ -12,25 +12,29 @@ import numpy as np
 from . import config
 from .asr_stream import AsrIncState, AsrResult, StreamingAsr, prefer_final_asr
 from .audio_buf import AudioBuffer
+from .asr_obs import (
+    KANA_AFFIRM_TO_EN as _KANA_AFFIRM_TO_EN,
+    KANA_AFFIRM_TO_ZH as _KANA_AFFIRM_TO_ZH,
+    classify_arbiter_pick as _classify_arbiter_pick,
+    dedupe_display_punct,
+    display_drop_chars as _display_drop_chars,
+    map_kana_affirm as _map_kana_affirm,
+    norm_asr_obs_cmp as _norm_asr_obs_cmp_fn,
+    pick_display_src as _pick_display_src,
+)
 from .endpoint_arbiter import ArbiterAction, EndpointArbiter
-
-# 展示标点：模型偶发把 ASR 已有句末再叠一层（？？ / ，。）
-_DUP_SENT_END = re.compile(r"([。？！?!，,])\1+")
-_COMMA_THEN_END = re.compile(r"[，,]+([。？！?!])")
-_END_THEN_COMMA = re.compile(r"([。？！?!])[，,]+")
-
-
-def dedupe_display_punct(punctuated: str) -> str:
-    """只用于展示：去掉叠出的连续句末/逗号垃圾。不改送 MT 的串。"""
-    s = punctuated or ""
-    s = _DUP_SENT_END.sub(r"\1", s)
-    s = _COMMA_THEN_END.sub(r"\1", s)
-    s = _END_THEN_COMMA.sub(r"\1", s)
-    return s
 from .mt_policy import (
     has_repeated_span,
     is_weekday_incomplete,
     should_skip_final_mt,
+)
+from .speculator import (
+    SpecOfflineHint,
+    compute_spec_need,
+    default_spec_counters,
+    launch_spec_job,
+    note_spec_cpu,
+    resolve_spec_job,
 )
 from .stable_prefix import StablePrefixTracker
 from .translate import Translator, detect_lang
@@ -41,39 +45,9 @@ from .early_cut_probe import (
     ProbeSnap,
     compute_oracle,
 )
-from .speculate_lead import estimate_2pass_wall_ms, speculate_trigger_silence_sec
 from .vad_stream import SpeechSegment, create_endpoint, vad_backend_label
 
 _UTT_STATS_BOUND = 16
-
-# SenseVoice 常把极短回应听成日语假名；按 force_src_lang 映射后再走 MT。
-# key = 去标点后的串（与 finalize 里 content 规范化一致）。
-_KANA_AFFIRM_TO_ZH = {
-    "うん": "嗯",
-    "うむ": "嗯",
-    "ええ": "嗯",
-    "いん": "嗯",
-    "ん": "嗯",
-    "はい": "对",
-    "はっ": "对",
-    # 单拍「な」在中文方向几乎总是短噪声/短回应误听
-    "な": "嗯",
-    "なっ": "嗯",
-}
-# 英文方向：只写已在 V2 失败里出现过的假名串；映射成英文短词后再 MT/TM。
-_KANA_AFFIRM_TO_EN = {
-    "うん": "Yeah.",
-    "あイ": "Yes.",  # ASR「あ、イ」去标点后
-}
-
-
-@dataclass
-class SpecOfflineHint:
-    """re-arm 仅 offline 命中：CUT 须与 live online finalize 合并。"""
-
-    offline_text: str
-    offline_ms: float
-    audio_samples: int = 0
 
 
 @dataclass
@@ -164,6 +138,8 @@ class DualTrackEngine:
         self.on_utt_final = None
         self._mic_probe = None
         self.subtitle_writer = None
+        self.event_bus = None
+        self.channel = "peer" if self.label == "loopback" else "me"
         self.endpoint = create_endpoint()
         tag = f" {self.label}" if self.label else ""
         print(f"[vad{tag}] backend={vad_backend_label(self.endpoint)}")
@@ -200,16 +176,7 @@ class DualTrackEngine:
         self._utt_stats: dict[int, DualTrackStats] = {}
         self._utt_speech_end: dict[int, float] = {}
         # 会话级投机统计（额外 CPU / cancel）
-        self.spec_counters = {
-            "starts": 0,
-            "hits": 0,
-            "cancel_speech": 0,
-            "miss_grow": 0,
-            "miss_timeout": 0,
-            "skip_headstart": 0,
-            "restarts": 0,
-            "cpu_ms": 0.0,  # 投机任务墙钟之和
-        }
+        self.spec_counters = default_spec_counters()
         self.reset_utt()
         self._probe_reset()
 
@@ -570,15 +537,7 @@ class DualTrackEngine:
             self._engine_silence_sec = 0.0
 
     def _note_spec_cpu(self, job: dict | None) -> None:
-        if not job:
-            return
-        wall = float(job.get("wall_ms") or 0.0)
-        if wall <= 0.0 and job.get("t0"):
-            wall = (time.perf_counter() - float(job["t0"])) * 1000.0
-        if wall > 0.0:
-            self.spec_counters["cpu_ms"] = (
-                float(self.spec_counters.get("cpu_ms", 0.0)) + wall
-            )
+        note_spec_cpu(self.spec_counters, job)
 
     def _clear_speculate(self, *, reason: str = "") -> None:
         job = self._spec
@@ -607,19 +566,7 @@ class DualTrackEngine:
         if int(getattr(self, "_spec_starts_utt", 0)) >= max_starts:
             return
         audio_sec = float(self.buf.size) / float(config.SAMPLE_RATE)
-        need = speculate_trigger_silence_sec(
-            audio_sec,
-            adaptive=bool(getattr(config, "ASR_SPECULATE_ADAPTIVE_LEAD", False)),
-            vad_silence_sec=float(config.VAD_SILENCE_SEC),
-            fixed_silence_sec=float(
-                getattr(config, "ASR_SPECULATE_SILENCE_SEC", 0.25)
-            ),
-            min_silence_sec=min_sil,
-            margin_sec=float(
-                getattr(config, "ASR_SPECULATE_ADAPTIVE_MARGIN_SEC", 0.05)
-            ),
-        )
-        pred_ms = estimate_2pass_wall_ms(audio_sec)
+        need, pred_ms = compute_spec_need(audio_sec, min_sil)
         # partial 冻结（停顿）时也触发，即便 VAD 静音计数滞后
         paused = self._unchanged_partials >= 1 and bool(
             (self._last_partial_text or "").strip()
@@ -639,64 +586,29 @@ class DualTrackEngine:
             return
         use_offline = bool(is_restart and rearm_mode == "offline")
         snap = self.buf.copy()
-        job: dict = {
-            "token": self._utt_id,
-            "n": int(snap.size),
-            "t0": time.perf_counter(),
-            "done": threading.Event(),
-            "res": None,
-            "restart": is_restart,
-            "kind": "offline" if use_offline else "full",
-            "wall_ms": 0.0,
-        }
-        self._spec = job
         self._spec_starts_utt = starts_before + 1
         self.spec_counters["starts"] = int(self.spec_counters.get("starts", 0)) + 1
-        if job["restart"]:
+        if is_restart:
             self.spec_counters["restarts"] = (
                 int(self.spec_counters.get("restarts", 0)) + 1
             )
-
-        def run() -> None:
-            try:
-                if use_offline:
-                    res = self.asr.transcribe_offline_only(snap)
-                    job["res"] = res
-                    job["offline_text"] = (res.text or "").strip()
-                    job["offline_ms"] = float(res.ms)
-                else:
-                    # 观测用 parts；测试 mock 可能只有 transcribe_with_2pass
-                    parts = getattr(self.asr, "transcribe_with_2pass_parts", None)
-                    if callable(parts):
-                        on, off, merged = parts(snap)
-                        job["res"] = merged
-                        job["online_text"] = (on.text or "").strip()
-                        job["offline_text"] = (
-                            (off.text or "").strip() if off is not None else ""
-                        )
-                        job["offline_ms"] = (
-                            float(off.ms) if off is not None else 0.0
-                        )
-                    else:
-                        job["res"] = self.asr.transcribe_with_2pass(snap)
-            except Exception as exc:  # noqa: BLE001
-                print(f"[ASR spec error] {exc}")
-            finally:
-                job["wall_ms"] = (time.perf_counter() - float(job["t0"])) * 1000.0
-                job["done"].set()
-
-        threading.Thread(target=run, daemon=True).start()
-        kind_s = f" kind={job['kind']}" if is_restart else ""
-        print(
-            f"[ASR spec start sil={sil:.2f}s need={need:.2f}s "
-            f"audio_sec={audio_sec:.2f} pred_decode_ms={pred_ms:.0f} "
-            f"samples={snap.size} utt_starts={self._spec_starts_utt}{kind_s}]"
+        self._spec = launch_spec_job(
+            asr=self.asr,
+            snap=snap,
+            token=self._utt_id,
+            is_restart=is_restart,
+            use_offline=use_offline,
+            starts_after=self._spec_starts_utt,
+            sil=sil,
+            need=need,
+            audio_sec=audio_sec,
+            pred_ms=pred_ms,
         )
 
     @staticmethod
     def _norm_asr_obs_cmp(t: str) -> str:
         """观测比对用：去标点/空白后再比，避免句号把 offline 误标成 merge。"""
-        return re.sub(r"[^\w\u4e00-\u9fff]+", "", t or "", flags=re.UNICODE).lower()
+        return _norm_asr_obs_cmp_fn(t)
 
     @staticmethod
     def classify_arbiter_pick(
@@ -705,40 +617,19 @@ class DualTrackEngine:
         merged: str | None,
     ) -> str | None:
         """online | offline | merge；比较前统一去标点（纯观测，不改仲裁）。"""
-        on = (online or "").strip() or None
-        off = (offline or "").strip() or None
-        m = (merged or "").strip()
-        if off is None and on is None:
-            return None
-        if off is None:
-            return "online"
-        if on is None:
-            return "offline"
-        mn = DualTrackEngine._norm_asr_obs_cmp(m)
-        if mn == DualTrackEngine._norm_asr_obs_cmp(off):
-            return "offline"
-        if mn == DualTrackEngine._norm_asr_obs_cmp(on):
-            return "online"
-        return "merge"
+        return _classify_arbiter_pick(online, offline, merged)
 
     @staticmethod
     def display_drop_chars(full: str, display: str) -> int:
         """展示文本相对 ASR 原文少几个字（去标点后按字符数）。"""
-        n_raw = DualTrackEngine._norm_asr_obs_cmp(full)
-        n_disp = DualTrackEngine._norm_asr_obs_cmp(display)
-        return len(n_raw) - len(n_disp)
+        return _display_drop_chars(full, display)
 
     @staticmethod
     def pick_display_src(
         full: str, puncted_display: str, min_drop: int = 4
     ) -> tuple[str, int]:
         """返回 (最终展示文本, 丢失字数)；丢失 >= min_drop 时回退 full。"""
-        drop_n = DualTrackEngine.display_drop_chars(full, puncted_display)
-        if not (puncted_display or "").strip():
-            return full, drop_n
-        if drop_n >= min_drop:
-            return full, drop_n
-        return puncted_display, drop_n
+        return _pick_display_src(full, puncted_display, min_drop=min_drop)
 
     def _stamp_asr_obs(
         self,
@@ -756,138 +647,16 @@ class DualTrackEngine:
     def _take_speculate(self, audio: np.ndarray):
         job = self._spec
         self._spec = None
-        if job is None:
-            return None
-        if int(job.get("token", -1)) != self._utt_id:
-            self._note_spec_cpu(job)
-            return None
-
-        # 1) 快照之后又出现语音 → 投机作废，回退到流式收尾（唯一允许重算的情况）
-        n0 = int(job.get("n", 0))
-        grew_n = int(audio.size) - n0
-        if grew_n > int(0.15 * config.SAMPLE_RATE):
-            tail = np.asarray(audio[n0:], dtype=np.float32).reshape(-1)
-            use_p90 = bool(getattr(config, "ASR_SPEC_MISS_GROW_USE_P90", True))
-            rms = 0.0
-            if tail.size:
-                if use_p90:
-                    # 30ms 帧 p90：避免「语音+长尾静音」均值被稀释漏判 miss_grow
-                    win = max(1, int(0.03 * config.SAMPLE_RATE))
-                    if tail.size < win:
-                        rms = float(
-                            np.sqrt(np.mean(np.square(tail), dtype=np.float64))
-                        )
-                    else:
-                        n_fr = int(tail.size // win)
-                        frames = tail[: n_fr * win].reshape(n_fr, win)
-                        fr = np.sqrt(
-                            np.mean(np.square(frames), axis=1, dtype=np.float64)
-                        )
-                        rms = float(np.percentile(fr, 90))
-                else:
-                    rms = float(
-                        np.sqrt(np.mean(np.square(tail), dtype=np.float64))
-                    )
-            floor = float(getattr(config, "VAD_SPEECH_RMS_MIN", 0.035)) * 0.45
-            # 快照后仅静音增长属预期（VAD 底限）；有语音增长 → miss
-            if rms >= floor:
-                self.spec_counters["miss_grow"] = (
-                    int(self.spec_counters.get("miss_grow", 0)) + 1
-                )
-                tag = "rms_p90" if use_p90 else "rms"
-                print(f"[ASR spec miss audio+{grew_n} {tag}={rms:.4f}]")
-                self._note_spec_cpu(job)
-                return None
-
-        # 2) 快照仍有效 → 只等同一个 job，禁止超时后再 finalize_stream（ASR 付两遍）。
-        done = bool(job["done"].is_set())
-        age = time.perf_counter() - float(job.get("t0", time.perf_counter()))
-        headstart = float(getattr(config, "ASR_SPECULATE_MIN_HEADSTART_SEC", 0.15))
-        # 仅首枪：re-arm 已付 cancel_speech；跳过会
-        # 强制新的串行 2pass（常比 drain 在途快照更慢）。
-        if (
-            not done
-            and age < headstart
-            and not bool(job.get("restart"))
-        ):
-            # 几乎没提前量（强切/极短静音）：投机不划算，直接走流式收尾
-            self.spec_counters["skip_headstart"] = (
-                int(self.spec_counters.get("skip_headstart", 0)) + 1
-            )
-            print(f"[ASR spec skip no-headstart age={age:.2f}s]")
-            self._note_spec_cpu(job)
-            return None
-        budget = float(getattr(config, "ASR_SPECULATE_WAIT_SEC", 0.55)) + float(
-            getattr(config, "ASR_SPECULATE_LATE_WAIT_SEC", 0.8)
+        res, obs_on, obs_off = resolve_spec_job(
+            job=job,
+            utt_id=self._utt_id,
+            audio=audio,
+            last_partial_text=self._last_partial_text,
+            counters=self.spec_counters,
         )
-        remain = max(0.05, budget - age)
-        t_wait = time.perf_counter()
-        if not done:
-            job["done"].wait(timeout=remain)
-        if not job["done"].is_set():
-            # 预算用尽仍在算：再 drain 同一 job，而不是另起一遍 final
-            print(f"[ASR spec drain age={age:.2f}s]")
-            job["done"].wait(timeout=2.0)
-        if not job["done"].is_set():
-            self.spec_counters["miss_timeout"] = (
-                int(self.spec_counters.get("miss_timeout", 0)) + 1
-            )
-            print(f"[ASR spec miss timeout age={age:.2f}s]")
-            self._note_spec_cpu(job)
-            return None
-        res = job.get("res")
-        self._note_spec_cpu(job)
-        if res is None:
-            return None
-        waited = (time.perf_counter() - t_wait) * 1000
-        self.spec_counters["hits"] = int(self.spec_counters.get("hits", 0)) + 1
-        if str(job.get("kind") or "full") == "offline":
-            off_t = (
-                str(job.get("offline_text") or "").strip()
-                or (getattr(res, "text", "") or "").strip()
-            )
-            off_ms = float(
-                job.get("offline_ms")
-                if job.get("offline_ms") is not None
-                else getattr(res, "ms", 0.0)
-            )
-            print(
-                f"[ASR spec offline-hint {off_ms:.0f}ms waited={waited:.0f}ms] "
-                f"{off_t!r}"
-            )
-            return SpecOfflineHint(
-                offline_text=off_t,
-                offline_ms=off_ms,
-                audio_samples=int(
-                    getattr(res, "audio_samples", 0) or job.get("n", 0)
-                ),
-            )
-        spec_t = (res.text or "").strip()
-        partial = (self._last_partial_text or "").strip()
-        # 早投机短稿 vs 已变长的 live partial：拒绝过期 hit（ASR_SPEC_REJECT_STALE 可关）
-        if (
-            bool(getattr(config, "ASR_SPEC_REJECT_STALE", True))
-            and partial
-            and spec_t
-            and len(partial) >= len(spec_t) + 12
-            and spec_t.lower() not in partial.lower()
-        ):
-            self.spec_counters["miss_stale"] = (
-                int(self.spec_counters.get("miss_stale", 0)) + 1
-            )
-            print(
-                f"[ASR spec miss stale short={spec_t[:40]!r} "
-                f"partial={partial[:48]!r}]"
-            )
-            self._note_spec_cpu(job)
-            return None
-        print(
-            f"[ASR spec hit {res.ms:.0f}ms waited={waited:.0f}ms] "
-            f"{spec_t!r}"
-        )
-        # 观测：full 2pass 投机的双假设（不改 hit 文本）
-        self._obs_spec_online = str(job.get("online_text") or "").strip() or None
-        self._obs_spec_offline = str(job.get("offline_text") or "").strip() or None
+        if obs_on is not None or obs_off is not None:
+            self._obs_spec_online = obs_on
+            self._obs_spec_offline = obs_off
         return res
 
     def _announce_utt(self) -> None:
@@ -1313,11 +1082,7 @@ class DualTrackEngine:
         # 假名短噪声：按方向映射成目标语短回应；其余跳过 MT
         kana_only = bool(content and re.fullmatch(r"[\u3040-\u30ffァ-ヶー]+", content))
         if kana_only:
-            mapped = None
-            if self.force_src_lang == "zh":
-                mapped = _KANA_AFFIRM_TO_ZH.get(content)
-            elif self.force_src_lang == "en":
-                mapped = _KANA_AFFIRM_TO_EN.get(content)
+            mapped = _map_kana_affirm(content, self.force_src_lang)
             if mapped:
                 print(f"--- 假名短回应映射 {full!r} → {mapped!r} ---")
                 full = mapped

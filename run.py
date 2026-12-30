@@ -94,7 +94,25 @@ def main(argv: list[str] | None = None) -> int:
         action="store_true",
         help="本机起字幕页 http://127.0.0.1:8765/（隐含开启 --subtitle）",
     )
+    parser.add_argument(
+        "--preset",
+        type=str,
+        default="",
+        help="YAML 场景预设名或路径（如 call_low_latency / meeting_high_acc）",
+    )
+    parser.add_argument(
+        "--no-progressive-boot",
+        action="store_true",
+        help="禁用渐进并行启动（恢复串行加载全部模型后才返回）",
+    )
     args = parser.parse_args(argv)
+
+    if args.preset.strip():
+        from app.settings import PipelineConfig
+
+        preset_cfg = PipelineConfig.from_yaml(args.preset.strip())
+        preset_cfg.apply_to_config()
+        print(f"[preset] 已加载场景预设: {args.preset.strip()}", flush=True)
 
     if args.list_loopback:
         from app.audio_io import list_loopback_devices
@@ -156,6 +174,9 @@ def main(argv: list[str] | None = None) -> int:
     if args.subtitle_serve:
         args.subtitle = True
 
+    from app.event_bus import EventBus
+
+    event_bus = EventBus()
     subtitle_writer = None
     subtitle_httpd = None
     if args.subtitle:
@@ -195,6 +216,8 @@ def main(argv: list[str] | None = None) -> int:
             process_t0=PROCESS_T0,
             tts_warmup_langs=tts_warmup_langs,
             tts_preload_bg_langs=tts_preload_bg_langs,
+            event_bus=event_bus,
+            progressive_boot=False if args.no_progressive_boot else None,
         )
 
         if args.mode == "file":

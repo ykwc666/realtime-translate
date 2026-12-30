@@ -2,8 +2,10 @@ from __future__ import annotations
 
 import os
 import re
+import threading
 import time
 from dataclasses import dataclass
+from typing import Callable
 
 from . import config
 from .mt_postedit import postedit_en_zh, postedit_zh_en
@@ -34,13 +36,71 @@ def detect_lang(text: str) -> str:
 
 
 class Translator:
-    def __init__(self) -> None:
+    def __init__(self, *, lazy_init: bool = False) -> None:
         os.environ.setdefault("OMP_NUM_THREADS", str(config.MT_THREADS))
         self.backend = config.MT_BACKEND
+        self._init_lock = threading.Lock()
+        self._ready = threading.Event()
+        self._init_error: Exception | None = None
+        self._init_thread: threading.Thread | None = None
+        if lazy_init:
+            self._ready.clear()
+        else:
+            self._do_init()
+
+    def _do_init(self) -> None:
         if self.backend == "ct2":
             self._init_ct2()
         else:
             self._init_transformers()
+        self._init_error = None
+        self._ready.set()
+
+    def start_async_init(
+        self,
+        on_status: Callable[[str, float | None, str], None] | None = None,
+    ) -> None:
+        """后台异步加载 MT 模型；已就绪则立即回调 ready。"""
+        with self._init_lock:
+            if self._ready.is_set() and self._init_error is None:
+                if on_status:
+                    on_status("ready", 0.0, "already loaded")
+                return
+            if self._init_thread is not None and self._init_thread.is_alive():
+                return
+
+            def _load() -> None:
+                t0 = time.perf_counter()
+                if on_status:
+                    on_status("loading", None, f"loading MT ({self.backend})")
+                try:
+                    self._do_init()
+                    ms = (time.perf_counter() - t0) * 1000.0
+                    if on_status:
+                        on_status("ready", ms, "")
+                except Exception as exc:  # noqa: BLE001
+                    self._init_error = exc
+                    self._ready.set()
+                    print(f"[load] MT 后台加载失败: {exc}", flush=True)
+                    if on_status:
+                        on_status("error", (time.perf_counter() - t0) * 1000.0, str(exc))
+
+            self._init_thread = threading.Thread(
+                target=_load, name="mt-loader", daemon=True
+            )
+            self._init_thread.start()
+
+    def wait_ready(self, timeout: float = 60.0) -> bool:
+        if self._ready.is_set():
+            if self._init_error is not None:
+                raise self._init_error
+            return True
+        ok = self._ready.wait(timeout=timeout)
+        if not ok:
+            raise TimeoutError(f"MT 模型在 {timeout:.1f}s 内未就绪")
+        if self._init_error is not None:
+            raise self._init_error
+        return True
 
     def _init_transformers(self) -> None:
         from transformers import AutoModelForSeq2SeqLM, AutoTokenizer
@@ -95,6 +155,10 @@ class Translator:
         text = (text or "").strip()
         if not text:
             return TranslateResult("zh", "en", "", 0.0)
+        if not self._ready.is_set():
+            self.wait_ready(timeout=60.0)
+        elif self._init_error is not None:
+            raise self._init_error
 
         src = src_lang or detect_lang(text)
         tgt = "en" if src == "zh" else "zh"

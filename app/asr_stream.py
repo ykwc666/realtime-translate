@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import os
 import re
+import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
@@ -166,7 +167,7 @@ def merge_overlap_text(prev: str, tail: str) -> str:
 class StreamingAsr:
     """ASR：sherpa Online Paraformer（默认）或 sherpa SenseVoice（回退）。"""
 
-    def __init__(self) -> None:
+    def __init__(self, *, lazy_2pass: bool = False) -> None:
         os.environ.setdefault("OMP_NUM_THREADS", str(config.ASR_THREADS))
         self.backend = config.ASR_BACKEND
         if self.backend not in _SUPPORTED:
@@ -177,6 +178,10 @@ class StreamingAsr:
         self.is_true_streaming = self.backend == "sherpa_paraformer_online"
         self.recognizer = None  # SenseVoice 离线（主路径或 2pass）
         self._2pass = False
+        self._2pass_lock = threading.Lock()
+        self._2pass_ready = threading.Event()
+        self._2pass_error: Exception | None = None
+        self._2pass_loader: threading.Thread | None = None
         # 2pass 并行路径复用；首次 submit 时懒创建线程池。
         self._2pass_pool: ThreadPoolExecutor | None = None
         if bool(getattr(config, "ASR_2PASS_PARALLEL", True)):
@@ -186,10 +191,62 @@ class StreamingAsr:
         if self.is_true_streaming:
             self._init_sherpa_paraformer_online()
             if bool(getattr(config, "ASR_FINAL_2PASS", False)):
-                self._init_sherpa_sensevoice()
-                self._2pass = self.recognizer is not None
+                if lazy_2pass:
+                    self._2pass_ready.clear()
+                else:
+                    self._init_sherpa_sensevoice()
+                    self._2pass = self.recognizer is not None
+                    self._2pass_ready.set()
+            else:
+                self._2pass_ready.set()
         else:
             self._init_sherpa_sensevoice()
+            self._2pass_ready.set()
+
+    def start_2pass_load(self, on_status: Callable[[str, float | None, str], None] | None = None) -> None:
+        """后台异步加载 SenseVoice 2pass 模型（仅 lazy_2pass=True 时有实际工作）。"""
+        if not self.is_true_streaming or not bool(getattr(config, "ASR_FINAL_2PASS", False)):
+            if on_status:
+                on_status("skipped", None, "2pass disabled")
+            return
+        with self._2pass_lock:
+            if self.recognizer is not None:
+                self._2pass = True
+                self._2pass_ready.set()
+                if on_status:
+                    on_status("ready", 0.0, "already loaded")
+                return
+            if self._2pass_loader is not None and self._2pass_loader.is_alive():
+                return
+
+            def _load() -> None:
+                t0 = time.perf_counter()
+                if on_status:
+                    on_status("loading", None, "loading sensevoice 2pass")
+                try:
+                    self._init_sherpa_sensevoice()
+                    self._2pass = self.recognizer is not None
+                    self._2pass_error = None
+                    ms = (time.perf_counter() - t0) * 1000.0
+                    if on_status:
+                        on_status("ready" if self._2pass else "skipped", ms, "")
+                except Exception as exc:  # noqa: BLE001
+                    self._2pass_error = exc
+                    self._2pass = False
+                    print(f"[load] sensevoice 2pass 后台加载失败: {exc}", flush=True)
+                    if on_status:
+                        on_status("error", (time.perf_counter() - t0) * 1000.0, str(exc))
+                finally:
+                    self._2pass_ready.set()
+
+            self._2pass_loader = threading.Thread(
+                target=_load, name="asr-2pass-loader", daemon=True
+            )
+            self._2pass_loader.start()
+
+    def wait_2pass_ready(self, timeout: float = 30.0) -> bool:
+        """等待后台 SenseVoice 2pass 就绪；未启用或已就绪立即返回 True。"""
+        return self._2pass_ready.wait(timeout=timeout)
 
     def close(self) -> None:
         """释放 2pass 线程池且不阻塞（wait=False）。
@@ -381,7 +438,10 @@ class StreamingAsr:
         if audio.size == 0:
             return AsrResult("", 0.0, 0)
         if self.recognizer is None:
-            return AsrResult("", 0.0, int(audio.size))
+            if not self._2pass_ready.is_set():
+                self.wait_2pass_ready(timeout=2.0)
+            if self.recognizer is None:
+                return AsrResult("", 0.0, int(audio.size))
         return self._transcribe_sherpa_offline(audio)
 
     def finalize_online_only(
