@@ -77,7 +77,7 @@ class AudioRefEvent:
     ts: float = field(default_factory=time.time)
 
 
-EventType = ReadyStatusEvent | PartialEvent | DraftMtEvent | FinalEvent | AudioRefEvent
+EventType = ReadyStatusEvent | PartialEvent | DraftMtEvent | FinalEvent | FinalRefineEvent | AudioRefEvent
 Subscriber = Callable[[Any], None]
 
 

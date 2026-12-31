@@ -1,74 +1,124 @@
-# BabelLive — 全本地端侧实时双语互译系统
+# BabelLive — Local-First Real-Time Bilingual Speech Translator & Proactive Meeting Agent
 
-> 原仓库名 `realtime-translate`。神用语言建起巴别塔让人无法沟通，**BabelLive** 用全本地端侧 AI 在你的笔记本 CPU 上实时打破语言隔阂。
-
-## 一、核心架构（纯本地 · 纯 CPU · 零 API 依赖）
-
-- **听（双轨专耳专听 ASR）**：`TEN-VAD`（`0.20s` 确认 + `0.60s` 引擎句首预录防吞字）+
-  - **中文轨 `[我]`**：阿里流式 `Paraformer Online` + `SenseVoice 2pass (language="zh")`；
-  - **英文轨 `[对方]`**：专用流式 **`Zipformer-EN int8`**（`73.4MB`，实时吐中文乱码 `7/15 → 0/15`）+ 2-Pass 定稿 **NVIDIA `Parakeet-TDT-0.6B-v2 int8`**（AMI 会议 + LibriSpeech-other 词错误率 `6.7% → 3.7%`，直降 44%，P50 `595ms`）；
-- **译（大小模型双层协同）**：
-  - **快层（104ms）**：`CTranslate2 int8 Opus-MT` 负责简单短句快车道（Smart Router）、说话中途浅灰实时草稿与首屏乐观上屏；
-  - **精修层（965ms）**：托管官方 `llama.cpp` b13810 `llama-server.exe`（multi-ISA AVX2 + `--cache-reuse`）运行 **腾讯 `HY-MT1.5-1.8B-Q4_K_M`**（支持原生术语干预 + 5 轮双人上下文翻译，后台异步流式原地替换，不阻塞音频采集）；
-  - **Copilot 通用副驾**：懒启动 `Qwen3.5-0.8B-Q4_K_M` 负责 2 分钟实时摘要、3 条英文回复建议与会后智能纪要（`--post latest --summarize`）；
-  - **可选扩展**：预留标准 OpenAI-compatible 环境变量接口（`RT_LLM_BASE_URL` / `RT_LLM_MODEL`），断网自动回退本地模型。
-- **说（TTS）**：离线 `Piper` 持久音频流 + 独立 `LOOPBACK_MUTE_ON_TTS` 环回防自听 + `--tts-route peer_only|both|off`
-- **产品形态**：原生置顶透明鼠标穿透悬浮字幕窗（`Ctrl+Shift+T` 全局热键解锁）+ 浏览器双人对话气泡页（SSE `<5ms` 推流 + `/api/history` 全量搜索/导出 + 动态术语表 + Copilot 播报）
-
-### 5 路端侧翻译模型真机对比（Ryzen 7 4800H 纯 CPU，同一套 18 句）
-
-| 模型 | 体积 | 启动 | 翻译 P50 | 翻译 P90 | 定位 |
-|---|---:|---:|---:|---:|---|
-| **Opus-MT (CT2)** | 78MB×2 | `0.6s` | **`104 ms`** | **`181 ms`** | 快层初稿 / 短句路由 |
-| **HY-MT1.5-1.8B（默认精修）** | 1081MB | `2.2s` | **`965 ms`** | `2,346 ms` | **纯翻译质量全场第一** |
-| **Qwen3.5-0.8B（默认 Copilot）** | **508MB** | `2.0s` | `1,297 ms` | **`1,807 ms`** | 2 分钟总结 `4.7s` 精准 JSON |
-| Qwen2.5-1.5B | 1066MB | `1.8s` | `1,202 ms` | `2,559 ms` | 过渡基线 |
-| Qwen3.5-2B | 1222MB | `2.4s` | `3,008 ms` | `4,678 ms` | 过慢，长句易串台 |
+> **100% Pure Local · Pure CPU (Ryzen 7 4800H AVX2, No GPU) · Zero Cloud API Dependency**
+>
+> 神用语言建起巴别塔让人无法沟通，**BabelLive** 在普通无独显笔记本 CPU 上，将 **88ms 级双工实时中英同传** 与 **事件驱动主动式会议 Agent + 跨会议三层 Hybrid RAG 记忆** 融为一体。
 
 ---
 
-## 二、快速启动
+## 一、双平面系统架构（实时同传平面 × 主动式会议 Agent 平面）
 
-### 1）一键桌面透明悬浮字幕（推荐 · 零回声）
+```mermaid
+flowchart TB
+    subgraph L1["1. 双路音频与自适应前端（16kHz · 零吞字）"]
+        MIC["🎙️ 麦克风 [我] ZH→EN<br/>自适应 GTCRN (-35dB) + 0.6s 预录 + TEN-VAD"]
+        LB["🔊 WASAPI 环回 [对方] EN→ZH<br/>0.6s 预录 + TEN-VAD + 并行 CAM++ 声纹分离"]
+    end
 
-双击 [start_overlay.bat](start_overlay.bat)，或运行：
+    subgraph L2["2. 专耳双轨 ASR + 语音原生语义判停"]
+        ASR_ZH["👂 中文专耳<br/>Paraformer Online + SenseVoice(zh)<br/>(可选 FireRedASR2-CTC 方言)"]
+        ASR_EN["👂 英文专耳<br/>Zipformer-EN int8 + NVIDIA Parakeet-TDT-0.6B-v2<br/>(WER 3.7% / 96.3% 准确率)"]
+        TURN["⏱️ Pipecat Smart Turn v3.2 (8.7MB ONNX)<br/>纯 NumPy 80-mel 韵律判停 + 投机解码"]
+    end
 
-```bat
-cd /d D:\xuanjian\realtime-translate
-.venv\Scripts\python.exe run.py --mode duplex --subtitle-serve --overlay --preset local_hymt_hybrid --tts-route peer_only
-```
+    subgraph L3["3. 快慢异构本地翻译引擎（音频轨永不阻塞）"]
+        FAST["⚡ 快层初稿：Opus-MT (CT2 int8)<br/>88.4ms + LocalAgreement-2 防闪烁锁定 (-94.3%)"]
+        LLM["🧠 后台精修：腾讯 Hy-MT3-1.8B (Q4_K_M)<br/>llama-server (Job Object + 熔断 + KV-Cache) · 1.71s 原地替换"]
+    end
 
-- 悬浮窗点击「穿透:关」开启鼠标穿透后，按 **`Ctrl+Shift+T`** 随时解锁。
-- 浏览器访问 <http://127.0.0.1:8765/> 查看双人对话气泡、全量搜索/导出、动态术语表与 Copilot。
+    BUS(("EventBus 内存事件总线"))
 
-### 2）切换翻译 + Copilot 同模预设（Qwen3.5-0.8B）
+    subgraph L4["4. 主动式会议 Agent & 三层 Hybrid RAG 平面"]
+        AGENT["🤖 ProactiveMeetingAgent<br/>2级触发路由 (F1 96.3%) · 5工具注册表 · HITL 术语挖词"]
+        RAG["🗄️ 三层持久化记忆 (SQLite FTS5 + N-gram RRF)<br/>跨会议溯源检索 (0.68ms) · 按人头行动项 · 说话人名册"]
+        COPILOT["💡 懒加载副驾：Qwen3.5-0.8B (GBNF JSON)<br/>2分钟摘要 · 3条英文回复 · 触发时暂停精修让核"]
+    end
 
-```bat
-.venv\Scripts\python.exe run.py --mode duplex --subtitle-serve --overlay --preset local_llm_hybrid --tts-route peer_only
-```
+    subgraph L5["5. 实时交互与输出"]
+        UI["🪟 透明穿透悬浮窗 (Ctrl+Shift+T) + 🌐 Web 会议驾驶舱 (SSE <5ms)<br/>说话人点击改名 · 实时 VU 电平 · 会后纪要与 .md/.srt 导出"]
+        TTS["🗣️ 离线 Piper TTS（ORT 限核 + 引用计数防啸叫）"]
+    end
 
-### 3）会后重译 + 纪要 + 术语飞轮
-
-```bat
-.venv\Scripts\python.exe run.py --post latest --summarize
-.venv\Scripts\python.exe run.py --apply-glossary data\sessions\<id>
-```
-
-双工会话采用 **O(1)/块独立双轨录音**（`mic_raw.wav` + `peer_raw.wav` + `peer_offset_sec`），会后零算力成本精准分离 `**[我]**` / `**[对方]**`。
-
-### 4）模型准备与测试
-
-```bat
-.venv\Scripts\python.exe scripts\download_sherpa_zipformer_en.py
-.venv\Scripts\python.exe scripts\download_parakeet_tdt_en.py
-.venv\Scripts\python.exe scripts\download_local_llm.py --model hy-mt1.5-1.8b
-.venv\Scripts\python.exe scripts\download_local_llm.py --model qwen3.5-0.8b
-.venv\Scripts\python.exe -m pytest -q
+    MIC --> ASR_ZH --> TURN
+    LB --> ASR_EN --> TURN
+    TURN --> FAST --> BUS
+    FAST -. "单Worker有界队列" .-> LLM -. "FinalRefineEvent" .-> BUS
+    BUS --> AGENT <--> RAG
+    BUS --> UI
+    BUS --> TTS
+    COPILOT -. "暂停精修让核" .-> LLM
+    COPILOT --> UI
 ```
 
 ---
 
-## 三、技术文档与学习复盘
+## 二、统一量化评测榜单（实测 Ryzen 7 4800H 纯 CPU · 一键复现）
 
-- **[优化学习笔记与面试复盘手册](docs/OPTIMIZATION_LEARNING_NOTES.md)**：完整记录从原型到纯 CPU 本地 SOTA 的架构演进、KV-Cache / VAD / 并发可靠性踩坑复盘与 8 道高频面试深挖 Q&A。
-- **[真实在线语音端到端实测报告](docs/E2E_ONLINE_TEST_REPORT.md)**：4 套公开数据集（21 条真实语音）三轮实测指标、抓出的实战 Bug 及 A/B 回退记录。
+运行 `python eval/run_benchmark.py` 可完整复现实时同传与 Agent/RAG 多维指标（详见 [BENCHMARK_SCOREBOARD.md](docs/BENCHMARK_SCOREBOARD.md)）：
+
+| 维度 | 核心指标 | 基线 | **BabelLive 当前 SOTA** | 收益 |
+|---|---|---|---|---|
+| **英文 2-Pass ASR** | AMI + LibriSpeech WER | `6.7%` (SenseVoice en) | **`3.7%`** (`Parakeet-TDT-0.6B-v2`) | **-44.8% 错词率** |
+| **自适应神经降噪** | 持续风扇噪 RMS (`0.025`) | `0.025` (误触发 `1`) | **`0.00045`** (`GTCRN auto`, 误触发 `0`) | **-35 dB** |
+| **语音韵律判停** | `Smart Turn v3.2` 完句 vs 截断 | 静态静音时长 | **完句 `0.98` / 截断 `0.11`** | 纯 NumPy 提取误差 `9e-6` |
+| **同传防闪烁** | `LocalAgreement-2` 擦除削减率 | 原始回退 `88` tok | 锁定后 `5` tok | **-94.3% 闪烁** |
+| **快慢异构翻译** | 首稿延迟 / 精修模型 | 同步阻塞等待 | **快层 `88.4 ms` / `Hy-MT3-1.8B` `1.71 s`** | 0 阻塞 / 0 乱码 |
+| **多人声纹分离** | `3D-Speaker CAM++` 192d | 单一 `[对方]` | **~120 ms/句**（与 2-Pass 并行 **0 增耗**） | 支持改名与按人头归属 |
+| **主动式会议 Agent** | Trigger Precision / Recall / F1 | 手动按钮触发 | **`92.9%` / `100.0%` / `96.3%`** (`2.32ms/turn`) | 行动项归属 & 溯源 **100%** |
+| **跨会议 Hybrid RAG** | SQLite FTS5 + N-gram RRF | 无跨会议记忆 | **Recall@1 `100%` / MRR `1.0`** (`0.68 ms`) | 毫秒级带引用卡片召回 |
+
+---
+
+## 三、核心工程深挖与数据驱动回退（Engineering Post-Mortems）
+
+1. **实测推翻“AVX2 开 q8 KV + Flash-Attn 更快”**：6 组消融实验证明在 Zen2 AVX2 纯 CPU 上开启 `-fa on -ctk q8_0 -ctv q8_0` 不仅慢 `100–400ms`，还会导致 1.8B 模型多轮复读崩溃；回退 `f16 KV + --cache-reuse 256` 并修复 4 轮后上下文前缀截断问题，恢复 **80%+ KV-Cache 命中**。
+2. **理性否决 2026 热门模型 `FireRedASR2-CTC` 作为默认**：10 条真实中文对话同场评测发现其 P50 耗时 `2360ms`（比 `SenseVoice(zh)` `368ms` 慢 **6.4 倍**）且普通话有同音错字，因此保留 `SenseVoice(zh)` 为默认，将 `FireRedASR2-CTC` 接为方言可选后端（`ASR_ZH_2PASS_BACKEND: firered2`）。
+3. **根治 4 个生产级底层 Bug**：`sherpa-onnx` `is_speech_detected` 绑定方法当布尔值导致 VAD 永远误开；`llama-server` SSE 缺省 `charset=utf-8` 引发中文乱码污染上下文雪崩；`Smart Turn` 按增长静音长度哈希导致缓存 0% 命中；双工 8 核线程预算隔离 + Win32 Job Object 零僵尸进程保障。
+
+---
+
+## 四、快速启动
+
+### 1）安装依赖与拉取本地模型
+
+```powershell
+python -m venv .venv
+.\.venv\Scripts\pip install -r requirements.txt
+
+# 按需一键拉取 2026 SOTA 本地模型栈（自动走国内镜像加速）
+.\.venv\Scripts\python.exe scripts\download_sherpa_paraformer_online.py
+.\.venv\Scripts\python.exe scripts\download_sherpa_sensevoice.py
+.\.venv\Scripts\python.exe scripts\download_sherpa_zipformer_en.py
+.\.venv\Scripts\python.exe scripts\download_parakeet_tdt_en.py
+.\.venv\Scripts\python.exe scripts\download_smart_turn.py
+.\.venv\Scripts\python.exe scripts\download_gtcrn.py
+.\.venv\Scripts\python.exe scripts\download_speaker_campplus.py
+.\.venv\Scripts\python.exe scripts\download_hy_mt3.py
+.\.venv\Scripts\python.exe scripts\download_local_llm.py --model qwen3.5-0.8b
+```
+
+### 2）一键启动桌面悬浮字幕 + Web 会议驾驶舱（推荐 · 零回声）
+
+双击 `start_overlay.bat`，或运行：
+
+```powershell
+.\.venv\Scripts\python.exe run.py --mode duplex --subtitle-serve --overlay --preset local_hymt_hybrid --tts-route peer_only
+```
+
+- **桌面悬浮窗**：支持鼠标穿透（`Ctrl+Shift+T` 全局热键解锁）、透明度切换、Copilot 3 条回复独立一键「播报 / 复制」、一键打开网页端。
+- **浏览器控制台** (`http://127.0.0.1:8765/`)：SSE `<5ms` 推流、LocalAgreement-2 防闪烁分色、点击说话人彩标实时改名（`Peer-1 → Alex`）、`.md / .srt / .txt` 多格式导出、动态术语表、一键会后纪要与术语飞轮入库、以及主动式 Agent & 跨会议 Hybrid RAG API。
+
+### 3）运行测试与多维评测套件
+
+```powershell
+.\.venv\Scripts\python.exe -m pytest -q
+.\.venv\Scripts\python.exe eval\run_benchmark.py
+```
+
+---
+
+## 五、深度文档
+
+- **[优化学习笔记与面试复盘手册](docs/OPTIMIZATION_LEARNING_NOTES.md)**：完整记录从 v1 原型到 2026 纯 CPU SOTA 架构演进、KV-Cache / VAD / 并发排错全过程。
+- **[多维评测榜单（SimulST + Agent + RAG）](docs/BENCHMARK_SCOREBOARD.md)**：可一键复现的完整量化指标。
+- **[真实在线语音端到端实测报告](docs/E2E_ONLINE_TEST_REPORT.md)**：4 套公开数据集（21 条真实语音）三轮实测记录。
