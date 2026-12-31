@@ -159,7 +159,14 @@ class SubtitleWriter:
             if isinstance(ev, ReadyStatusEvent):
                 self.set_ready(ev.component, ev.status)
             elif isinstance(ev, DraftMtEvent):
-                self.set_draft(ev.channel, ev.src, ev.draft_tgt, ev.src_lang)
+                self.set_draft(
+                    ev.channel,
+                    ev.src,
+                    ev.draft_tgt,
+                    ev.src_lang,
+                    committed_tgt=ev.committed_tgt,
+                    provisional_tgt=ev.provisional_tgt,
+                )
             elif isinstance(ev, FinalRefineEvent):
                 self.refine_channel(
                     ev.utt_id,
@@ -218,9 +225,23 @@ class SubtitleWriter:
         src: str,
         draft_tgt: str,
         src_lang: str = "zh",
+        *,
+        committed_tgt: str = "",
+        provisional_tgt: str = "",
     ) -> None:
         ch = "peer" if channel == "peer" else "me"
-        self._offer(("draft_ch", ch, str(src or ""), str(draft_tgt or ""), src_lang, time.time()))
+        self._offer(
+            (
+                "draft_ch",
+                ch,
+                str(src or ""),
+                str(draft_tgt or ""),
+                src_lang,
+                time.time(),
+                str(committed_tgt or ""),
+                str(provisional_tgt or ""),
+            )
+        )
 
     def final(self, zh: str, en: str) -> None:
         self.final_channel("me", zh, en, src_lang="zh", tgt_lang="en")
@@ -442,11 +463,16 @@ class SubtitleWriter:
             self._publish_state(st)
         elif kind == "draft_ch":
             ch, src, draft_tgt, src_lang, ts = item[1], item[2], item[3], item[4], float(item[5])
+            committed_tgt = str(item[6]) if len(item) > 6 else ""
+            provisional_tgt = str(item[7]) if len(item) > 7 else ""
             cur = self._partials.get(ch) or {"text": src, "src_lang": src_lang, "draft_tgt": ""}
             if not cur.get("text"):
                 cur["text"] = src
             cur["draft_tgt"] = draft_tgt
             cur["src_lang"] = src_lang
+            if committed_tgt or provisional_tgt:
+                cur["committed_tgt"] = committed_tgt
+                cur["provisional_tgt"] = provisional_tgt
             self._partials[ch] = cur
             cur_state = "speaking"
             st = SubtitleState(

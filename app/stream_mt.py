@@ -1,21 +1,198 @@
-"""双层流式草稿译文调度器（视觉层与 TTS 语音层彻底解耦）。
+"""双层流式草稿译文调度器 + LocalAgreement-N 同传防闪烁策略（视觉层与 TTS 语音层彻底解耦）。
 
 在说话中途，仅当 partial 稳定且达到防抖间隔时，用单工作线程后台跑一次
-轻量 CT2 草稿翻译，并发布 DraftMtEvent 推向字幕页（浅灰斜体实时预览）。
+轻量 CT2 草稿翻译，经 LocalAgreement-2（连续两次解码最长公共前缀单调锁定）
+稳定化后，发布 DraftMtEvent 推向字幕页（锁定前缀稳态展示 + 尾部浅色草稿）。
 绝不写入 DialogueMemory，也绝不入队 TTS。
 """
 from __future__ import annotations
 
+import collections
+import re
 import threading
 import time
+from dataclasses import dataclass
 from typing import Any
 
 from . import config
 from .event_bus import DraftMtEvent, EventBus
 
+# 中英混排 token 切分：英文词/数字作为整体，中文单字/标点单独切分，空白附着于前词以无损还原
+_TOKEN_EN_RE = re.compile(r"\S+\s*")
+_TOKEN_ZH_RE = re.compile(r"[A-Za-z0-9_]+(?:['.-][A-Za-z0-9_]+)*\s*|[^\s]\s*")
+
+
+def _tokenize_for_agreement(text: str, tgt_lang: str = "en") -> list[str]:
+    s = (text or "").strip()
+    if not s:
+        return []
+    if (tgt_lang or "en").lower().startswith("zh"):
+        return _TOKEN_ZH_RE.findall(s)
+    return _TOKEN_EN_RE.findall(s)
+
+
+def _norm_tok(tok: str) -> str:
+    return tok.strip().lower()
+
+
+def _lcp_len(seqs: list[list[str]]) -> int:
+    if not seqs:
+        return 0
+    min_len = min(len(s) for s in seqs)
+    k = 0
+    while k < min_len:
+        ref = _norm_tok(seqs[0][k])
+        if all(_norm_tok(s[k]) == ref for s in seqs[1:]):
+            k += 1
+        else:
+            break
+    return k
+
+
+@dataclass(frozen=True)
+class AgreementResult:
+    display_tgt: str
+    committed_tgt: str
+    provisional_tgt: str
+    raw_erased: int
+    effective_erased: int
+
+
+class LocalAgreementPolicy:
+    """IWSLT 同声传译标准 LocalAgreement-N 前缀锁定策略（默认 N=2）。
+
+    特点：
+    - 连续 N 次译文假设的最长公共前缀（LCP）单调锁定，永不回退闪烁；
+    - 即使最新假设在已锁定前缀内部发生抖动，也保留已锁定前缀并在尾部对齐拼接；
+    - 同步统计原始擦除量（raw_erased）与稳定后实际擦除量（effective_erased），
+      直接量化同传核心指标 Normalized Erasure (NE / 闪烁率)。
+    """
+
+    def __init__(self, n: int = 2) -> None:
+        self.n = max(0, int(n))
+        self._history: collections.deque[list[str]] = collections.deque(
+            maxlen=max(1, self.n)
+        )
+        self._committed_tokens: list[str] = []
+        self._last_raw_tokens: list[str] = []
+        self._last_display_tokens: list[str] = []
+        self.updates: int = 0
+        self.raw_erased_tokens: int = 0
+        self.effective_erased_tokens: int = 0
+        self.committed_updates: int = 0
+
+    def reset(self) -> None:
+        self._history.clear()
+        self._committed_tokens = []
+        self._last_raw_tokens = []
+        self._last_display_tokens = []
+
+    @property
+    def committed_text(self) -> str:
+        return "".join(self._committed_tokens).strip()
+
+    def stats(self) -> dict[str, float | int]:
+        raw = self.raw_erased_tokens
+        eff = self.effective_erased_tokens
+        reduction = ((raw - eff) / raw) if raw > 0 else 0.0
+        return {
+            "updates": self.updates,
+            "committed_updates": self.committed_updates,
+            "raw_erased_tokens": raw,
+            "effective_erased_tokens": eff,
+            "flicker_reduction_ratio": round(max(0.0, reduction), 4),
+        }
+
+    def update(self, hypothesis: str, *, tgt_lang: str = "en") -> AgreementResult:
+        hyp = (hypothesis or "").strip()
+        toks = _tokenize_for_agreement(hyp, tgt_lang=tgt_lang)
+        self.updates += 1
+
+        # 统计不加 LA-N 时原始译文的回退擦除 token 数
+        if self._last_raw_tokens:
+            raw_lcp = _lcp_len([self._last_raw_tokens, toks])
+            raw_erased = max(0, len(self._last_raw_tokens) - raw_lcp)
+        else:
+            raw_erased = 0
+        self.raw_erased_tokens += raw_erased
+        self._last_raw_tokens = list(toks)
+
+        if self.n <= 1 or not toks:
+            self._last_display_tokens = list(toks)
+            self.effective_erased_tokens += raw_erased
+            return AgreementResult(
+                display_tgt=hyp,
+                committed_tgt="",
+                provisional_tgt=hyp,
+                raw_erased=raw_erased,
+                effective_erased=raw_erased,
+            )
+
+        self._history.append(toks)
+
+        # 当收集满 N 次假设时，计算 N 路最长公共前缀并单调推进已锁定前缀
+        if len(self._history) >= self.n:
+            lcp = _lcp_len(list(self._history))
+            if lcp > len(self._committed_tokens):
+                # 确保新锁定前缀与旧已锁定前缀兼容（单调不回退）
+                if not self._committed_tokens or _lcp_len(
+                    [self._committed_tokens, toks[:lcp]]
+                ) == len(self._committed_tokens):
+                    self._committed_tokens = list(toks[:lcp])
+                    self.committed_updates += 1
+
+        # 构造防闪烁展示：锁定前缀不动 + 提取最新假设中位于锁定前缀之后的未定尾部
+        c_len = len(self._committed_tokens)
+        if c_len == 0:
+            display_tokens = list(toks)
+            provisional_tokens = list(toks)
+        else:
+            prefix_match = _lcp_len([self._committed_tokens, toks])
+            if prefix_match == c_len:
+                provisional_tokens = list(toks[c_len:])
+            else:
+                # 发生了已锁前缀内抖动：尝试按最后 1–2 个锁定 token 在新假设中重对齐，否则取长度差尾部
+                tail_start = min(len(toks), c_len)
+                last_anchor = _norm_tok(self._committed_tokens[-1])
+                for idx in range(max(0, c_len - 2), min(len(toks), c_len + 3)):
+                    if _norm_tok(toks[idx]) == last_anchor:
+                        tail_start = idx + 1
+                        break
+                provisional_tokens = list(toks[tail_start:])
+            display_tokens = list(self._committed_tokens) + provisional_tokens
+
+        if self._last_display_tokens:
+            eff_lcp = _lcp_len([self._last_display_tokens, display_tokens])
+            eff_erased = max(0, len(self._last_display_tokens) - eff_lcp)
+        else:
+            eff_erased = 0
+        self.effective_erased_tokens += eff_erased
+        self._last_display_tokens = list(display_tokens)
+
+        committed_str = "".join(self._committed_tokens).strip()
+        provisional_str = "".join(provisional_tokens).strip()
+        if committed_str and provisional_str:
+            sep = (
+                ""
+                if (tgt_lang or "en").lower().startswith("zh")
+                and not (committed_str[-1].isascii() and provisional_str[0].isascii())
+                else " "
+            )
+            display_str = f"{committed_str}{sep}{provisional_str}"
+        else:
+            display_str = committed_str or provisional_str
+
+        return AgreementResult(
+            display_tgt=display_str,
+            committed_tgt=committed_str,
+            provisional_tgt=provisional_str,
+            raw_erased=raw_erased,
+            effective_erased=eff_erased,
+        )
+
 
 class StreamingDraftTranslator:
-    """单工作线程 + 合并丢弃过期请求（coalescing）的视觉草稿译者。"""
+    """单工作线程 + 合并丢弃过期请求（coalescing）+ LocalAgreement-2 防闪烁视觉草稿译者。"""
 
     def __init__(
         self,
@@ -26,6 +203,7 @@ class StreamingDraftTranslator:
         min_interval_sec: float | None = None,
         min_chars: int | None = None,
         min_delta_chars: int | None = None,
+        agreement_n: int | None = None,
     ) -> None:
         self.translator = translator
         self.event_bus = event_bus
@@ -45,6 +223,12 @@ class StreamingDraftTranslator:
             if min_delta_chars is not None
             else getattr(config, "STREAM_MT_MIN_DELTA_CHARS", 2)
         )
+        la_n = (
+            int(agreement_n)
+            if agreement_n is not None
+            else int(getattr(config, "STREAM_MT_LOCAL_AGREEMENT_N", 2) or 0)
+        )
+        self.agreement = LocalAgreementPolicy(n=la_n)
         self._lock = threading.Lock()
         self._utt_id = 0
         self._last_src = ""
@@ -59,6 +243,7 @@ class StreamingDraftTranslator:
             self._last_src = ""
             self._last_submit_t = 0.0
             self._pending = None
+            self.agreement.reset()
 
     def offer(self, text: str, *, src_lang: str = "zh", utt_id: int = 0) -> bool:
         """非阻塞提交 partial；符合防抖与增量门槛时返回 True 并异步翻译。"""
@@ -74,6 +259,7 @@ class StreamingDraftTranslator:
                 self._last_src = ""
                 self._last_submit_t = 0.0
                 self._pending = None
+                self.agreement.reset()
             if s == self._last_src:
                 return False
             if self._last_src and abs(len(s) - len(self._last_src)) < self.min_delta_chars:
@@ -120,6 +306,7 @@ class StreamingDraftTranslator:
                 with self._lock:
                     if utt_id != self._utt_id:
                         continue
+                    ag = self.agreement.update(draft_text, tgt_lang=tgt_lang)
                     self.emitted_count += 1
                 bus = self.event_bus
                 if bus is not None:
@@ -127,10 +314,12 @@ class StreamingDraftTranslator:
                         DraftMtEvent(
                             channel=self.channel,
                             src=src,
-                            draft_tgt=draft_text,
+                            draft_tgt=ag.display_tgt,
                             src_lang=src_lang,
                             tgt_lang=tgt_lang,
                             utt_id=utt_id,
+                            committed_tgt=ag.committed_tgt,
+                            provisional_tgt=ag.provisional_tgt,
                         )
                     )
             except Exception as exc:  # noqa: BLE001

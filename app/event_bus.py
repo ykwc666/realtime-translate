@@ -35,6 +35,8 @@ class DraftMtEvent:
     tgt_lang: str = "en"
     ts: float = field(default_factory=time.time)
     utt_id: int = 0
+    committed_tgt: str = ""
+    provisional_tgt: str = ""
 
 
 @dataclass(frozen=True)

@@ -190,6 +190,8 @@ STREAM_DRAFT_MT_ENABLED = True
 STREAM_MT_MIN_INTERVAL_SEC = 0.9
 STREAM_MT_MIN_CHARS = 4
 STREAM_MT_MIN_DELTA_CHARS = 2
+# 同传流式稳定策略：LocalAgreement-N（N=2 连续两次解码最长公共前缀锁定防闪烁；0=关闭）
+STREAM_MT_LOCAL_AGREEMENT_N = 2
 # Arbiter hold 墙上超时（秒）：无新文本变化则强制 CUT。0=关。
 # 防短/弱信号「VAD 已弹出但 engine 未 in_speech」后 hold 被 _begin_utt 清掉，或快进 wav 时 sync 窗饿死。
 ENDPOINT_HOLD_TIMEOUT_SEC = 3.0
