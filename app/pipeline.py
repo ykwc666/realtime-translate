@@ -230,11 +230,23 @@ class TranslatePipeline:
             t0 = time.perf_counter()
             if hasattr(self.asr, "start_2pass_load"):
                 self._emit_ready("asr_2pass", "loading")
-                self.asr.start_2pass_load(
-                    on_status=lambda st, ms, detail: self._emit_ready(
-                        "asr_2pass", st, ms, detail
+                # 按本机实际启用的方向后台预热专语种 2pass（Parakeet-TDT-0.6B-v2 / SenseVoice-zh）
+                preload_l = tuple(
+                    lg for lg in ("zh", "en") if lg in langs or lg in tts_preload_bg_langs or not langs
+                ) or ("zh", "en")
+                try:
+                    self.asr.start_2pass_load(
+                        on_status=lambda st, ms, detail: self._emit_ready(
+                            "asr_2pass", st, ms, detail
+                        ),
+                        preload_langs=preload_l,
                     )
-                )
+                except TypeError:
+                    self.asr.start_2pass_load(
+                        on_status=lambda st, ms, detail: self._emit_ready(
+                            "asr_2pass", st, ms, detail
+                        )
+                    )
                 self.asr.wait_2pass_ready(timeout=60.0)
             else:
                 self._emit_ready(
@@ -242,6 +254,13 @@ class TranslatePipeline:
                     "ready" if getattr(self.asr, "_2pass", False) else "skipped",
                     (time.perf_counter() - t0) * 1000.0,
                 )
+            # 同步预热 Smart Turn v3.2 共享 ONNX（约 150ms），避免首次停顿在音频线程冷加载
+            try:
+                from .semantic_endpoint import prewarm_smart_turn
+
+                prewarm_smart_turn()
+            except Exception:  # noqa: BLE001
+                pass
 
         def _load_mt() -> None:
             if hasattr(self.translator, "start_async_init"):
@@ -338,6 +357,17 @@ class TranslatePipeline:
                     closer()
                 except Exception:  # noqa: BLE001
                     pass
+        sched = getattr(getattr(self, "translator", None), "_refine_scheduler", None)
+        if sched is not None and callable(getattr(sched, "close", None)):
+            try:
+                sched.close()
+            except Exception:  # noqa: BLE001
+                pass
+        if self.tts is not None and callable(getattr(self.tts, "close", None)):
+            try:
+                self.tts.close()
+            except Exception:  # noqa: BLE001
+                pass
         if self.session_recorder is not None:
             try:
                 self.session_recorder.close()
@@ -647,6 +677,10 @@ class TranslatePipeline:
             lb.stop()
             t_mic.join(timeout=2.0)
             t_lb.join(timeout=2.0)
+            if self.tts is not None and aec is not None:
+                self.tts.on_playback_pcm = None
+            eng_mic.close()
+            eng_lb.close()
 
     def run_dualsim(self, path: str, play: bool = False) -> list:
         """离线双轨仿真：将 wav 分块喂入（无麦）。"""

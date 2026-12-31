@@ -381,7 +381,7 @@ def test_build_translation_messages_caps_long_context() -> None:
         "hello", "en", "zh", context_turns=long_turns, model_name="HY-MT1.5-1.8B-Q4_K_M.gguf"
     )
     assert len(msgs) == 1
-    assert len(msgs[0]["content"]) < 900
+    assert len(msgs[0]["content"]) < 1400
 
 
 def test_semantic_turn_en_ignores_cjk_filler_noise() -> None:

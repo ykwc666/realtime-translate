@@ -355,6 +355,10 @@ def main(argv: list[str] | None = None) -> int:
             glossary=glossary_store,
             llm_client=shared_llm,
         )
+        # 生产接线：触发 Copilot 时自动暂停后台 Hy-MT3 精修让出 CPU 核心
+        from app.dual_track import get_refine_scheduler
+
+        copilot.pause_refine_cb = get_refine_scheduler(pipe.translator).set_paused
 
         if args.mode == "file":
             if not args.file:

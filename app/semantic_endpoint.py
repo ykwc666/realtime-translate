@@ -243,21 +243,48 @@ def extract_whisper_log_mel(
     return log_spec[None, :, :].astype(np.float32)
 
 
+_SHARED_SMART_TURN_LOCK = threading.Lock()
+_SHARED_SMART_TURN_RUNNERS: dict[str, "SmartTurnOnnxRunner"] = {}
+
+
+def get_shared_smart_turn_runner(model_path: Path | None = None) -> "SmartTurnOnnxRunner":
+    """进程级共享 Smart Turn v3.2 单例（避免双工模式重复加载两份 ONNX Session）。"""
+    p = Path(model_path) if model_path is not None else (config.MODELS_DIR / "smart_turn.onnx")
+    key = str(p.resolve() if p.exists() else p)
+    with _SHARED_SMART_TURN_LOCK:
+        runner = _SHARED_SMART_TURN_RUNNERS.get(key)
+        if runner is None:
+            runner = SmartTurnOnnxRunner(p)
+            _SHARED_SMART_TURN_RUNNERS[key] = runner
+        return runner
+
+
+def prewarm_smart_turn() -> bool:
+    """后台渐进启动时预热 Smart Turn v3.2 ONNX，避免首次停顿在音频线程冷加载。"""
+    if not bool(getattr(config, "ENDPOINT_SMART_TURN_ONNX", True)):
+        return False
+    p = config.MODELS_DIR / "smart_turn.onnx"
+    if not p.is_file():
+        return False
+    runner = get_shared_smart_turn_runner(p)
+    return runner._ensure_session() is not None
+
+
 class SmartTurnOnnxRunner:
-    """线程安全的 Pipecat Smart Turn v3.2 CPU ONNX 推理封装（带最近推理结果缓存）。"""
+    """线程安全的 Pipecat Smart Turn v3.2 CPU ONNX 推理封装（带按停顿去重缓存）。"""
 
     def __init__(self, model_path: Path, *, num_threads: int | None = None) -> None:
         self.model_path = Path(model_path)
         self.num_threads = int(
             num_threads
             if num_threads is not None
-            else getattr(config, "ENDPOINT_SMART_TURN_THREADS", 2)
+            else getattr(config, "ENDPOINT_SMART_TURN_THREADS", 1)
         )
         self._lock = threading.Lock()
         self._session: Any = None
         self._input_name: str = "input_features"
         self._load_failed = False
-        self._cache_key: tuple[int, int] | None = None
+        self._cache_key: tuple[Any, ...] | None = None
         self._cache_prob: float | None = None
         self.infer_count: int = 0
         self.last_ms: float = 0.0
@@ -290,13 +317,24 @@ class SmartTurnOnnxRunner:
             print(f"[smart-turn] 加载失败，回退纯文本规则: {exc}")
             return None
 
-    def predict(self, audio: np.ndarray) -> float | None:
+    def predict(
+        self, audio: np.ndarray, *, cache_token: tuple[Any, ...] | None = None
+    ) -> float | None:
         wav = np.asarray(audio, dtype=np.float32).reshape(-1)
         if wav.size < int(0.35 * _WHISPER_SR):
             return None
-        # 缓存键：按 ~100ms 粒度 + 尾段峰值哈希，避免同一静音停顿内反复 tick 重复跑 ONNX
-        tail_sig = int(round(float(np.max(np.abs(wav[-1600:]))) * 1000))
-        key = (wav.size // 1600, tail_sig)
+        if cache_token is not None:
+            key: tuple[Any, ...] = ("tok", *cache_token)
+        else:
+            # 无显式停顿 token 时，截掉尾部纯静音帧再按语音有效长度哈希，避免每 100ms 静音追加导致缓存 0% 命中
+            abs_w = np.abs(wav)
+            nz = np.flatnonzero(abs_w >= 0.008)
+            speech_end = int(nz[-1]) + 1 if nz.size else wav.size
+            key = ("sp", speech_end // 1600, int(round(float(abs_w[:speech_end].max()) * 1000)) if speech_end > 0 else 0)
+            # 仅保留语音结尾 + 0.25s 尾静音送入模型，避免拉长静音反复偏移 8s 窗口
+            trim_end = min(wav.size, speech_end + int(0.25 * _WHISPER_SR))
+            if trim_end >= int(0.35 * _WHISPER_SR):
+                wav = wav[:trim_end]
         with self._lock:
             if self._cache_key == key and self._cache_prob is not None:
                 return self._cache_prob
@@ -359,7 +397,9 @@ class SemanticTurnDetector:
             else bool(getattr(config, "ENDPOINT_SMART_TURN_ONNX", True))
         )
         self._onnx_runner: SmartTurnOnnxRunner | None = (
-            SmartTurnOnnxRunner(self._onnx_path) if self._use_onnx else None
+            get_shared_smart_turn_runner(self._onnx_path)
+            if (self._use_onnx and onnx_path is None)
+            else (SmartTurnOnnxRunner(self._onnx_path) if self._use_onnx else None)
         )
 
     def has_onnx_model(self) -> bool:

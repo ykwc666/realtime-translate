@@ -235,6 +235,7 @@ class StreamingDraftTranslator:
         self._last_submit_t = 0.0
         self._pending: tuple[int, str, str] | None = None
         self._worker_busy = False
+        self._last_ct2_cache: tuple[int, str, str, str, str, bool] | None = None
         self.emitted_count = 0
 
     def reset(self, utt_id: int = 0) -> None:
@@ -243,7 +244,22 @@ class StreamingDraftTranslator:
             self._last_src = ""
             self._last_submit_t = 0.0
             self._pending = None
+            if int(utt_id) >= 0:
+                self._last_ct2_cache = None
             self.agreement.reset()
+
+    def lookup_cached_draft(
+        self, utt_id: int, src: str, src_lang: str
+    ) -> tuple[str, str, bool] | None:
+        """零开销 Draft-to-Final 精确缓存：若终句文本与已译草稿完全一致，直接 0ms 复用 CT2 结果。"""
+        s = (src or "").strip()
+        if not s:
+            return None
+        with self._lock:
+            c = self._last_ct2_cache
+            if c is not None and c[0] == int(utt_id) and c[1] == s and c[2] == src_lang:
+                return c[3], c[4], c[5]
+        return None
 
     def offer(self, text: str, *, src_lang: str = "zh", utt_id: int = 0) -> bool:
         """非阻塞提交 partial；符合防抖与增量门槛时返回 True 并异步翻译。"""
@@ -296,16 +312,25 @@ class StreamingDraftTranslator:
                 # 只做极速草稿，不污染对话记忆
                 draft_fn = getattr(self.translator, "_translate_ct2_or_tf", None)
                 if callable(draft_fn):
-                    draft_text, _raw, _tm = draft_fn(src, src_lang, tgt_lang)
+                    draft_text, draft_raw, draft_tm = draft_fn(src, src_lang, tgt_lang)
                 else:
                     res = self.translator.translate(src, src_lang=src_lang)
                     draft_text = getattr(res, "text", "") or ""
+                    draft_raw, draft_tm = draft_text, False
                 draft_text = (draft_text or "").strip()
                 if not draft_text:
                     continue
                 with self._lock:
                     if utt_id != self._utt_id:
                         continue
+                    self._last_ct2_cache = (
+                        int(utt_id),
+                        src,
+                        src_lang,
+                        draft_text,
+                        str(draft_raw or draft_text),
+                        bool(draft_tm),
+                    )
                     ag = self.agreement.update(draft_text, tgt_lang=tgt_lang)
                     self.emitted_count += 1
                 bus = self.event_bus

@@ -72,20 +72,27 @@ class DialogueMemory:
             return list(self._turns)[-k:]
 
     def recent_prefix_stable(
-        self, block_size: int = 8, keep_after_compact: int = 2
+        self,
+        block_size: int = 8,
+        keep_after_compact: int = 2,
+        max_total_chars: int = 1200,
     ) -> list[Turn]:
-        """块淘汰追加式滑窗：连续 block_size 轮保持前缀字节完全一致，最大化 KV-Cache 命中率。"""
+        """块淘汰追加式滑窗：在轮数与总字符预算内保持前缀字节完全一致，最大化 KV-Cache 命中率。"""
         bs = max(1, int(block_size))
         keep = max(0, min(bs, int(keep_after_compact)))
+        char_cap = max(200, int(max_total_chars))
         with self._lock:
             if not self._turns:
                 return []
-            span = self._total_added - self._prefix_anchor
-            if span > bs:
-                self._prefix_anchor = max(0, self._total_added - keep)
             base_idx = self._total_added - len(self._turns)
             rel_start = max(0, self._prefix_anchor - base_idx)
-            return list(self._turns)[rel_start:]
+            window = list(self._turns)[rel_start:]
+            total_chars = sum(min(len(t.src), 120) + min(len(t.tgt), 120) + 12 for t in window)
+            if len(window) > bs or (len(window) > keep and total_chars > char_cap):
+                self._prefix_anchor = max(0, self._total_added - keep)
+                rel_start = max(0, self._prefix_anchor - base_idx)
+                window = list(self._turns)[rel_start:]
+            return window
 
     def since(self, window_sec: float = 120.0, now: float | None = None) -> list[Turn]:
         cutoff = (time.time() if now is None else float(now)) - max(0.0, float(window_sec))

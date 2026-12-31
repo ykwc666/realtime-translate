@@ -46,7 +46,7 @@ ASR_EXPLICIT_LANG_2PASS = True
 SHERPA_PUNCT_DIR = MODELS_DIR / "sherpa-punct-ct-zh-en"
 SHERPA_PUNCT_MODEL = SHERPA_PUNCT_DIR / "model.int8.onnx"
 ASR_PUNCT_ENABLED = True  # 模型存在才加载
-ASR_PUNCT_THREADS = 2
+ASR_PUNCT_THREADS = 1
 # 句尾展示用标点（MT 仍吃裸 ASR，避免「现在是星期。」拧译）
 ASR_PUNCT_DISPLAY = True
 # 在线多人说话人分离（3D-Speaker CAM++ ONNX，28MB；仅用于对方 loopback 音轨区分 Peer-1/Peer-2）
@@ -207,7 +207,7 @@ ENDPOINT_SEMANTIC_ENABLED = False
 ENDPOINT_FAST_SILENCE_SEC = 0.25
 # Pipecat Smart Turn v3.2 语音原生语义判停（models/smart_turn.onnx 存在且语义端点开启时生效）
 ENDPOINT_SMART_TURN_ONNX = True
-ENDPOINT_SMART_TURN_THREADS = 2
+ENDPOINT_SMART_TURN_THREADS = 1
 ENDPOINT_SMART_TURN_COMPLETE_THR = 0.65
 ENDPOINT_SMART_TURN_INCOMPLETE_THR = 0.25
 # 视觉流式草稿译文（只更新字幕草稿，绝不触发 TTS / 不改 final 指标）

@@ -250,6 +250,12 @@ class LoopbackStream:
                 self._q.put_nowait(None)
             except queue.Full:
                 pass
+            try:
+                import ctypes
+
+                ctypes.windll.ole32.CoUninitialize()
+            except Exception:
+                pass
 
     def stop(self) -> None:
         self._stop.set()

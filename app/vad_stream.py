@@ -243,7 +243,8 @@ class SherpaVadEndpoint:
         self._window = window
         self._pending = np.zeros(0, dtype=np.float32)
         self._speech_started = False
-        self._utt_audio = np.zeros(0, dtype=np.float32)
+        self._utt_chunks: list[np.ndarray] = []
+        self._utt_len = 0
         self._absolute_pos = 0
         self._utt_start = 0
         self._silence_samples = 0
@@ -286,7 +287,7 @@ class SherpaVadEndpoint:
     def in_speech(self) -> bool:
         # 优先用本侧 latch；segment pop 后 silero 标志可能滞后
         return self._speech_started or (
-            _vad_is_speech_detected(self._vad) and self._utt_audio.size > 0
+            _vad_is_speech_detected(self._vad) and self._utt_len > 0
         )
 
     @property
@@ -309,7 +310,8 @@ class SherpaVadEndpoint:
         self._vad.reset()
         self._pending = np.zeros(0, dtype=np.float32)
         self._speech_started = False
-        self._utt_audio = np.zeros(0, dtype=np.float32)
+        self._utt_chunks = []
+        self._utt_len = 0
         self._silence_samples = 0
         self._hang_hold = False
         self._silence_needed = self._silence_base
@@ -320,16 +322,35 @@ class SherpaVadEndpoint:
 
 
 
+    def _append_utt(self, arr: np.ndarray) -> None:
+        if arr.size:
+            self._utt_chunks.append(arr)
+            self._utt_len += int(arr.size)
+
+    def _take_utt_audio(self) -> np.ndarray:
+        if not self._utt_chunks:
+            return np.zeros(0, dtype=np.float32)
+        audio = (
+            self._utt_chunks[0].copy()
+            if len(self._utt_chunks) == 1
+            else np.concatenate(self._utt_chunks)
+        )
+        self._utt_chunks = []
+        self._utt_len = 0
+        return audio
+
     def _emit_utt(self, audio: np.ndarray) -> SpeechSegment | None:
         if audio.size < self._min_speech:
             self._speech_started = False
-            self._utt_audio = np.zeros(0, dtype=np.float32)
+            self._utt_chunks = []
+            self._utt_len = 0
             self._silence_samples = 0
             return None
         start = self._utt_start
         end = start + audio.size
         self._speech_started = False
-        self._utt_audio = np.zeros(0, dtype=np.float32)
+        self._utt_chunks = []
+        self._utt_len = 0
         self._silence_samples = 0
         return SpeechSegment(audio=audio.copy(), start_sample=start, end_sample=end)
 
@@ -350,14 +371,15 @@ class SherpaVadEndpoint:
                     start_sample=self._utt_start,
                     end_sample=self._utt_start + samples.size,
                 )
-        if out is None and self._utt_audio.size:
+        if out is None and self._utt_len > 0:
             self.last_emit_path = "flush"
-            out = self._emit_utt(self._utt_audio)
+            out = self._emit_utt(self._take_utt_audio())
         else:
             if out is not None:
                 self.last_emit_path = "flush"
             self._speech_started = False
-            self._utt_audio = np.zeros(0, dtype=np.float32)
+            self._utt_chunks = []
+            self._utt_len = 0
             self._silence_samples = 0
         return out
 
@@ -415,18 +437,20 @@ class SherpaVadEndpoint:
                     if pre_chunks:
                         pre_audio = np.concatenate(pre_chunks)
                         self._utt_start = max(0, self._absolute_pos - int(pre_audio.size))
-                        self._utt_audio = pre_audio
+                        self._utt_chunks = [pre_audio]
+                        self._utt_len = int(pre_audio.size)
                     else:
                         self._utt_start = self._absolute_pos
-                        self._utt_audio = np.zeros(0, dtype=np.float32)
+                        self._utt_chunks = []
+                        self._utt_len = 0
                     self._note_open(win)  # 原始窗，非 win_vad
-                self._utt_audio = np.concatenate([self._utt_audio, win_proc])
+                self._append_utt(win_proc)
             elif self._speech_started:
                 # 神经 VAD 已落回静音 → 自行累计尾静音并在达到 _silence_needed 时强制 endpoint。
-                self._utt_audio = np.concatenate([self._utt_audio, win_proc])
+                self._append_utt(win_proc)
                 self._silence_samples += int(win.size)
                 if self._silence_samples >= self._silence_needed:
-                    forced = self._emit_utt(self._utt_audio)
+                    forced = self._emit_utt(self._take_utt_audio())
                     if forced is not None:
                         self.last_emit_path = "silence_forced"
                         self.emit_silence_forced_count += 1
@@ -450,7 +474,8 @@ class SherpaVadEndpoint:
                 )
                 self.last_emit_path = "model_endpoint"
                 self._speech_started = False
-                self._utt_audio = np.zeros(0, dtype=np.float32)
+                self._utt_chunks = []
+                self._utt_len = 0
                 self._silence_samples = 0
         return out
 

@@ -132,16 +132,23 @@ class RefineScheduler:
                 print(f"[mt-refine-worker error] {exc}")
 
 
+_REFINE_SCHED_LOCK = threading.Lock()
+
+
 def get_refine_scheduler(translator: object) -> RefineScheduler:
     sched = getattr(translator, "_refine_scheduler", None)
     if isinstance(sched, RefineScheduler):
         return sched
-    sched = RefineScheduler()
-    try:
-        setattr(translator, "_refine_scheduler", sched)
-    except Exception:  # noqa: BLE001
-        pass
-    return sched
+    with _REFINE_SCHED_LOCK:
+        sched = getattr(translator, "_refine_scheduler", None)
+        if isinstance(sched, RefineScheduler):
+            return sched
+        sched = RefineScheduler()
+        try:
+            setattr(translator, "_refine_scheduler", sched)
+        except Exception:  # noqa: BLE001
+            pass
+        return sched
 
 
 @dataclass
@@ -283,6 +290,16 @@ class DualTrackEngine:
         self.spec_counters = default_spec_counters()
         self.reset_utt()
         self._probe_reset()
+
+    def close(self) -> None:
+        """确定性释放 TTS 工作线程与在途投机任务。"""
+        self._clear_speculate(reason="close")
+        tq = getattr(self, "tts_q", None)
+        if tq is not None and callable(getattr(tq, "close", None)):
+            try:
+                tq.close()
+            except Exception:  # noqa: BLE001
+                pass
 
     def _probe_reset(self) -> None:
         self._probe_snaps: dict[float, ProbeSnap] = {}
@@ -899,12 +916,20 @@ class DualTrackEngine:
                     and bus is not None
                     and bool(getattr(config, "MT_HYBRID_ASYNC_REFINE", True))
                 ):
-                    # 快层 CT2 立即返回（~100ms，不阻塞音频线程）；异步精修推迟到 final_channel 之后启动，
-                    # 防止 FinalRefineEvent 抢跑丢帧、多子句互相覆盖，以及绕过智能短句路由。
+                    # 快层 CT2 立即返回（~88ms，不阻塞音频线程）；若命中同句草稿缓存则 0ms 直接复用！
                     t_d0 = time.perf_counter()
-                    draft_txt, draft_raw, draft_tm = self.translator._translate_ct2_or_tf(
-                        clause, src_lang_f, tgt_lang_f
+                    draft_mt_obj = getattr(self, "_draft_mt", None)
+                    cached_draft = (
+                        draft_mt_obj.lookup_cached_draft(utt_id_snap, clause, src_lang_f)
+                        if draft_mt_obj is not None and hasattr(draft_mt_obj, "lookup_cached_draft")
+                        else None
                     )
+                    if cached_draft is not None:
+                        draft_txt, draft_raw, draft_tm = cached_draft
+                    else:
+                        draft_txt, draft_raw, draft_tm = self.translator._translate_ct2_or_tf(
+                            clause, src_lang_f, tgt_lang_f
+                        )
                     from .translate import TranslateResult
 
                     mt = TranslateResult(
@@ -1267,6 +1292,22 @@ class DualTrackEngine:
                 else self.buf.asarray()
             )
 
+        # 并行启动 CAM++ 声纹识别（仅需原始波形，与 2-Pass ASR 重叠执行 → 隐藏 ~120ms 延迟至 0ms）
+        self._current_speaker = ""
+        _spk_box: list = [None]
+        _spk_thread: threading.Thread | None = None
+        spk_tracker = getattr(self, "speaker_tracker", None)
+        if spk_tracker is not None and audio.size > 0:
+
+            def _run_spk(_a=audio, _tr=spk_tracker) -> None:
+                try:
+                    _spk_box[0] = _tr.identify(_a)
+                except Exception as exc:  # noqa: BLE001
+                    print(f"[speaker error] {exc}")
+
+            _spk_thread = threading.Thread(target=_run_spk, name="spk-id", daemon=True)
+            _spk_thread.start()
+
         # Offline re-arm：online finalize 与 drain offline hint 并行，
         # 使 CUT wall ≈ max(online, offline_remain)，非相加。
         obs_on: str | None = None
@@ -1461,41 +1502,52 @@ class DualTrackEngine:
         if len(content) < min_chars and content in short_ok:
             print(f"--- 短回应放行 MT ({full!r}) ---")
 
-        # 对方音轨在线声纹分离（CAM++ ONNX，约 15-25ms）：区分 Peer-1 / Peer-2 / ...
-        self._current_speaker = ""
-        spk_tracker = getattr(self, "speaker_tracker", None)
-        if spk_tracker is not None and audio.size > 0:
-            try:
-                spk_m = spk_tracker.identify(audio)
-                if spk_m is not None:
-                    self._current_speaker = spk_m.speaker_id
-                    self.stats.speaker = spk_m.speaker_id
-                    print(
-                        f"[speaker {spk_m.ms:.0f}ms] {spk_m.speaker_id} "
-                        f"(sim={spk_m.similarity:.2f}{' NEW' if spk_m.is_new else ''})"
-                    )
-            except Exception as exc:  # noqa: BLE001
-                print(f"[speaker error] {exc}")
+        # 收割并行 CAM++ 声纹结果（已与 2-Pass ASR 重叠，通常此刻已就绪，0ms 等待）
+        if _spk_thread is not None:
+            _spk_thread.join(timeout=0.35)
+            spk_m = _spk_box[0]
+            if spk_m is not None:
+                self._current_speaker = spk_m.speaker_id
+                self.stats.speaker = spk_m.speaker_id
+                print(
+                    f"[speaker {spk_m.ms:.0f}ms] {spk_m.speaker_id} "
+                    f"(sim={spk_m.similarity:.2f}{' NEW' if spk_m.is_new else ''})"
+                )
 
         with self._lock:
             self.tracker.finalize(full, translated_src="")
         self.translated_bits.clear()
-        # MT 吃裸 ASR（切分也只看 ASR 原生标点）；展示标点整句只跑一次。
-        # OfflinePunctuation 总会句末化 — 勿把带标点整句喂给 Opus-MT。
+        # 标点与快层 MT 并行重叠执行（两者都只依赖裸 ASR 文本 full，省去 30-50ms 串行等待）
         self.stats.src_raw = full
+        _punct_box: list = [None]
+        _punct_thread: threading.Thread | None = None
+        _need_punct_model = bool(getattr(config, "ASR_PUNCT_DISPLAY", False)) and not bool(
+            (self.force_src_lang == "en" or detect_lang(full) == "en")
+            and re.search(r"[.?!,]", full)
+        )
+        if _need_punct_model:
+
+            def _run_punct(_f=full) -> None:
+                from .punct import add_punctuation
+
+                _punct_box[0] = add_punctuation(_f)
+
+            _punct_thread = threading.Thread(target=_run_punct, name="punct-bg", daemon=True)
+            _punct_thread.start()
+
         self._translate_final(full, mute_cb=mute_cb)
         display_src = full
         if bool(getattr(config, "ASR_PUNCT_DISPLAY", False)):
-            is_en_already_puncted = bool(
-                (self.force_src_lang == "en" or detect_lang(full) == "en")
-                and re.search(r"[.?!,]", full)
-            )
-            if is_en_already_puncted:
+            if not _need_punct_model:
                 puncted_display = dedupe_display_punct(full)
             else:
-                from .punct import add_punctuation
-
-                puncted, punct_ms = add_punctuation(full)
+                if _punct_thread is not None:
+                    _punct_thread.join(timeout=1.5)
+                res_p = _punct_box[0]
+                if res_p is not None:
+                    puncted, punct_ms = res_p
+                else:
+                    puncted, punct_ms = full, 0.0
                 puncted_display = dedupe_display_punct(puncted or full)
                 if punct_ms > 0 and puncted_display != full:
                     print(f"[punct {punct_ms:.0f}ms] {full!r} → {puncted_display!r}")
@@ -1611,6 +1663,7 @@ class DualTrackEngine:
                         src_lang=src_lang_snap,
                         tgt_lang=tgt_lang_snap,
                         done=True,
+                        speaker=spk_id,
                     )
                 )
 
@@ -1649,6 +1702,7 @@ class DualTrackEngine:
                                     src_lang=src_lang_snap,
                                     tgt_lang=tgt_lang_snap,
                                     done=False,
+                                    speaker=spk_id,
                                 )
                             )
 
@@ -1699,6 +1753,7 @@ class DualTrackEngine:
                         src_lang=src_lang_snap,
                         tgt_lang=tgt_lang_snap,
                         done=True,
+                        speaker=spk_id,
                     )
                 )
 

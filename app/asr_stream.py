@@ -197,11 +197,11 @@ class StreamingAsr:
         self._2pass_ready = threading.Event()
         self._2pass_error: Exception | None = None
         self._2pass_loader: threading.Thread | None = None
-        # 2pass 并行路径复用；首次 submit 时懒创建线程池。
+        # 2pass 并行路径复用；双工两路共享池，4 workers 防止互饿
         self._2pass_pool: ThreadPoolExecutor | None = None
         if bool(getattr(config, "ASR_2PASS_PARALLEL", True)):
             self._2pass_pool = ThreadPoolExecutor(
-                max_workers=2, thread_name_prefix="asr2pass"
+                max_workers=4, thread_name_prefix="asr2pass"
             )
         if self.is_true_streaming:
             self._init_sherpa_paraformer_online()
@@ -220,8 +220,13 @@ class StreamingAsr:
             self._init_sherpa_sensevoice()
             self._2pass_ready.set()
 
-    def start_2pass_load(self, on_status: Callable[[str, float | None, str], None] | None = None) -> None:
-        """后台异步加载 SenseVoice 2pass 模型（仅 lazy_2pass=True 时有实际工作）。"""
+    def start_2pass_load(
+        self,
+        on_status: Callable[[str, float | None, str], None] | None = None,
+        *,
+        preload_langs: tuple[str, ...] = (),
+    ) -> None:
+        """后台异步加载 2pass 离线模型（含专语种 SenseVoice(zh) / Parakeet-TDT-0.6B-v2 预热，消除首句 2-5s 冷卡顿）。"""
         if not self.is_true_streaming or not bool(getattr(config, "ASR_FINAL_2PASS", False)):
             if on_status:
                 on_status("skipped", None, "2pass disabled")
@@ -236,13 +241,21 @@ class StreamingAsr:
             if self._2pass_loader is not None and self._2pass_loader.is_alive():
                 return
 
+            langs_to_warm = tuple(l for l in preload_langs if l in ("zh", "en"))
+
             def _load() -> None:
                 t0 = time.perf_counter()
                 if on_status:
-                    on_status("loading", None, "loading sensevoice 2pass")
+                    on_status("loading", None, "loading 2pass asr")
                 try:
                     self._init_sherpa_sensevoice()
                     self._2pass = self.recognizer is not None
+                    if self._2pass and langs_to_warm:
+                        for lg in langs_to_warm:
+                            try:
+                                self._get_offline_recognizer(lg)
+                            except Exception as sub_exc:  # noqa: BLE001
+                                print(f"[load] 2pass ({lg}) 后台预热跳过: {sub_exc}", flush=True)
                     self._2pass_error = None
                     ms = (time.perf_counter() - t0) * 1000.0
                     if on_status:

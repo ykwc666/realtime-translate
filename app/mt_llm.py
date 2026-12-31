@@ -108,8 +108,8 @@ def is_hy_mt_model(model_name: str) -> bool:
     return "hy-mt" in low or "hunyuan-mt" in low
 
 
-_MAX_CONTEXT_TURN_CHARS = 140
-_MAX_CONTEXT_TOTAL_CHARS = 650
+_MAX_CONTEXT_TURN_CHARS = 120
+_MAX_CONTEXT_TOTAL_CHARS = 1200
 
 
 def _cap_context_turns(
@@ -119,12 +119,12 @@ def _cap_context_turns(
     max_turn_chars: int = _MAX_CONTEXT_TURN_CHARS,
     max_total_chars: int = _MAX_CONTEXT_TOTAL_CHARS,
 ) -> list[tuple[str, str, str]]:
-    """裁剪上下文防止单条长独白塞爆本地 CPU prefill（支持 8 轮块淘汰追加前缀）。"""
+    """裁剪单条上下文；在块预算内从头部顺次保留（不从头部弹出），最大化 llama-server KV-Cache 前缀命中。"""
     if not context_turns:
         return []
     kept: list[tuple[str, str, str]] = []
     total = 0
-    for t in reversed(list(context_turns)[-max_turns:]):
+    for t in list(context_turns)[-max_turns:]:
         s = (t.src or "").strip()
         g = (t.tgt or "").strip()
         if len(s) > max_turn_chars:
@@ -136,7 +136,6 @@ def _cap_context_turns(
             break
         kept.append((t.role_label(), s, g))
         total += cost
-    kept.reverse()
     return kept
 
 

@@ -16,6 +16,7 @@ from pathlib import Path
 from . import config
 
 _lock = threading.Lock()
+_infer_lock = threading.Lock()
 _punct = None
 _load_failed = False
 
@@ -86,7 +87,8 @@ def add_punctuation(text: str) -> tuple[str, float]:
         return t, 0.0
     t0 = time.perf_counter()
     try:
-        out = (eng.add_punctuation(t) or t).strip()
+        with _infer_lock:
+            out = (eng.add_punctuation(t) or t).strip()
     except Exception as exc:  # noqa: BLE001
         print(f"[punct] infer error: {exc}")
         return t, 0.0
