@@ -194,6 +194,10 @@ VAD_WEAK_GAIN_PEAK_MAX = 0.03
 VAD_AGC_ENABLED = False
 # VAD 开说前置环形预卷缓冲（秒），防止吞掉首词起音
 VAD_PREROLL_SEC = 0.30
+# TEN-VAD 内部开说确认窗口（秒）；最终收句仍由 MIN_SPEECH_SEC=0.55 过滤短噪声点击
+VAD_TEN_MIN_SPEECH_SEC = 0.20
+# DualTrackEngine 开说前置环形缓冲（秒）：开口瞬间把前 0.6s 塞进 self.buf，彻底解决吞前两个字
+ENGINE_PREROLL_SEC = 0.60
 
 # 播放 TTS 后继续静音麦（秒），盖住扬声器尾音/房间混响，减轻回授。
 # 仅当 TTS_MUTE_MIC=True 时生效。

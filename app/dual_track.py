@@ -1,6 +1,7 @@
 """精简双轨：流式 ASR 只做字幕草稿；句尾整句 MT/TTS。中途默认不译。"""
 from __future__ import annotations
 
+import collections
 import re
 import threading
 import time
@@ -259,6 +260,8 @@ class DualTrackEngine:
         self._tts_version = 0
         self._asr_state = AsrIncState()
         self.buf = AudioBuffer()
+        self._pre_buf: collections.deque[np.ndarray] = collections.deque()
+        self._pre_samples = 0
         self.arbiter = EndpointArbiter()
         self.tts_q = TtsQueue(
             tts if play else None,
@@ -431,6 +434,10 @@ class DualTrackEngine:
 
     def reset_utt(self) -> None:
         self.buf.clear()
+        pre_buf = getattr(self, "_pre_buf", None)
+        if pre_buf is not None:
+            pre_buf.clear()
+        self._pre_samples = 0
         self.in_speech = False
         self.last_partial_t = 0.0
         self.last_partial_audio_sec = 0.0
@@ -1611,6 +1618,33 @@ class DualTrackEngine:
         self.reset_utt()
         return out
 
+    def _push_preroll(self, chunk_f: np.ndarray) -> None:
+        pre_sec = float(getattr(config, "ENGINE_PREROLL_SEC", 0.60) or 0.0)
+        if pre_sec <= 0 or chunk_f.size == 0:
+            return
+        pre_buf = getattr(self, "_pre_buf", None)
+        if pre_buf is None:
+            pre_buf = collections.deque()
+            self._pre_buf = pre_buf
+            self._pre_samples = 0
+        max_samples = max(1, int(pre_sec * config.SAMPLE_RATE))
+        pre_buf.append(chunk_f.copy())
+        self._pre_samples += int(chunk_f.size)
+        while len(pre_buf) > 1 and self._pre_samples > max_samples:
+            old = pre_buf.popleft()
+            self._pre_samples -= int(old.size)
+
+    def _drain_preroll_into_buf(self) -> None:
+        pre_buf = getattr(self, "_pre_buf", None)
+        if not pre_buf:
+            return
+        while pre_buf:
+            c = pre_buf.popleft()
+            if c.size:
+                self.buf.append(c)
+                self.audio_sec += c.size / float(config.SAMPLE_RATE)
+        self._pre_samples = 0
+
     def feed_chunk(
         self,
         chunk: np.ndarray,
@@ -1676,8 +1710,10 @@ class DualTrackEngine:
         # 若只看 endpoint 会丢掉收尾 chunk → final ASR 少末字（多少/怎么样）。
         if self.in_speech or self.endpoint.in_speech or self._holding_cut:
             if not self.in_speech:
-                # 若已在 hold VAD 候选，保留仲裁状态。
+                # 若已在 hold VAD 候选，保留仲裁状态；新开句则把前置 pre-roll 拼入 self.buf 防吞前两个字
                 self._begin_utt(preserve_hold=bool(self._holding_cut))
+                if not self._holding_cut:
+                    self._drain_preroll_into_buf()
             if not self._holding_cut:
                 chunk_f = np.asarray(chunk, dtype=np.float32).reshape(-1)
                 self.buf.append(chunk_f)
@@ -1876,6 +1912,8 @@ class DualTrackEngine:
                             self.endpoint.reset()
                             return self._finalize_utt(seg, mute_cb=mute_cb)
             if seg is None:
+                if not self.in_speech and not self._holding_cut:
+                    self._push_preroll(np.asarray(chunk, dtype=np.float32).reshape(-1))
                 return None
 
         # 短/弱片段：VAD 可能在 engine.in_speech 前 emit segment。

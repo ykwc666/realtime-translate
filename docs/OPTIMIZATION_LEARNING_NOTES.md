@@ -55,6 +55,10 @@ flowchart LR
   - 我曾尝试在前端加 `SpeechGatedAgc`（`target_rms=0.08, max_gain=16.0, alpha=0.35`）。虽然极低音量的 `minds14_zh_off240` 被抬起来了，但**隔离实验证明**：`minds14_en_off180`（9.98s 正常音频）在 `AGC=False` 时 `TEN-VAD` 正常切出 `7.3s`，开 `AGC=True` 后反而变成了 `[]`！
   - **原因**：激进动态增益把词间底噪也放大到了接近语音电平，破坏了神经 VAD 依赖的**语音/静音信噪比对比度**。所以最终将 `VAD_AGC_ENABLED` 默认置为 `False`（保留为可选弱远场开关，并将默认参数调柔和至 `target_rms=0.04, max_gain=6.0`）。
   - **工程原则**：*任何一个听起来“很高级”的优化，必须跑真实音频 A/B；如果伤害召回率，立刻用数据说话回退。*
+- **真人实麦追修：彻底解决“开头漏掉前两个字”**（[app/dual_track.py](file:///D:/xuanjian/realtime-translate/app/dual_track.py)、[app/vad_stream.py](file:///D:/xuanjian/realtime-translate/app/vad_stream.py)）：
+  - **双层根因**：① `TEN-VAD` C++ 初始化把 `min_speech_duration` 设成了 `MIN_SPEECH_SEC=0.55s`，必须听满 550ms 才肯开口；② `300ms` 预卷缓冲之前只放在 `SherpaVadEndpoint._utt_audio` 里，但流式识别实际读的是 `DualTrackEngine.buf`，开口前那 0.5s 音频全被扔了。
+  - **修复**：`VAD_TEN_MIN_SPEECH_SEC = 0.20s`（最终输出仍按 `0.55s` 过滤短噪声）+ 在 `DualTrackEngine` 自身加 `ENGINE_PREROLL_SEC = 0.60s` 环形缓冲，开口瞬间整段灌进 `self.buf`。
+  - **5 条真实录音复测（100% 找回句首）**：`想要了解一下…` → **`你好，我想要了解一下…`**；`和我的父母…` → **`我可以和我的父母…`**；`可取多少钱？` → **`我最多可以取多少钱？`**；`款项转入账户。` → **`如何将款项转入账户？`**；`Read through it…` → **`You open the window, you read through it…`**（一字不落）。
 
 ---
 

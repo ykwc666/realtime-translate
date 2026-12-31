@@ -36,6 +36,8 @@ class PipelineConfig:
     VAD_MAX_UTT_SEC: float = 15.0
     VAD_AGC_ENABLED: bool = False
     VAD_PREROLL_SEC: float = 0.30
+    VAD_TEN_MIN_SPEECH_SEC: float = 0.20
+    ENGINE_PREROLL_SEC: float = 0.60
 
     MIC_DENOISE: bool = False
     MIC_AEC_ENABLED: bool = False

@@ -220,7 +220,9 @@ class SherpaVadEndpoint:
                 getattr(config, "VAD_TEN_THRESHOLD", 0.5)
             )
             vad_cfg.ten_vad.min_silence_duration = float(config.VAD_SILENCE_SEC)
-            vad_cfg.ten_vad.min_speech_duration = float(config.MIN_SPEECH_SEC)
+            # C++ 开说确认用较短窗口（0.20s），最终输出仍由 _emit_utt 按 MIN_SPEECH_SEC 拦截短噪声
+            ten_min_sp = float(getattr(config, "VAD_TEN_MIN_SPEECH_SEC", 0.20) or 0.20)
+            vad_cfg.ten_vad.min_speech_duration = min(ten_min_sp, float(config.MIN_SPEECH_SEC))
             vad_cfg.ten_vad.max_speech_duration = float(config.VAD_MAX_UTT_SEC)
             window = int(vad_cfg.ten_vad.window_size)
         else:

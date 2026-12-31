@@ -245,3 +245,73 @@ def test_copilot_monolingual_and_schema(tmp_path: Path) -> None:
     assert res["used_llm"] is True
     assert seen_rf and seen_rf[0]["type"] == "json_schema"
     assert paused_events == [True, False]
+
+
+def test_dual_track_engine_preroll_captures_onset_chunks(monkeypatch) -> None:
+    from unittest.mock import MagicMock
+
+    from app.audio_buf import AudioBuffer
+    from app.dual_track import DualTrackEngine, DualTrackStats
+    from app.stable_prefix import StablePrefixTracker
+
+    monkeypatch.setattr(config, "ENGINE_PREROLL_SEC", 0.50)
+    monkeypatch.setattr(config, "ENDPOINT_SEMANTIC_ENABLED", False)
+    monkeypatch.setattr(config, "VAD_EMPTY_ABORT_SEC", 0.0)
+    monkeypatch.setattr(config, "VAD_MAX_UTT_SEC", 0.0)
+    monkeypatch.setattr(config, "PARTIAL_INTERVAL_SEC", 99.0)
+
+    eng = DualTrackEngine.__new__(DualTrackEngine)
+    eng.asr = MagicMock(is_true_streaming=True)
+    eng.translator = MagicMock()
+    eng.tts = None
+    eng.play = False
+    eng.force_src_lang = "zh"
+    eng.label = "mic"
+    eng.channel = "me"
+    eng.endpoint = MagicMock()
+    eng.endpoint.in_speech = False
+    eng.endpoint.feed.return_value = None
+    eng.tracker = StablePrefixTracker(agree_needed=2, min_commit_chars=2)
+    eng._lock = threading.Lock()
+    eng._partial_busy = False
+    eng._last_partial_text = ""
+    eng._pending_src = ""
+    eng._pending_since = 0.0
+    eng._translated_src = ""
+    eng._utt_id = 0
+    eng._asr_seq = 0
+    eng._tts_seq = 0
+    eng._tts_version = 0
+    eng._asr_state = MagicMock()
+    eng.buf = AudioBuffer()
+    eng._pre_buf = __import__("collections").deque()
+    eng._pre_samples = 0
+    eng.arbiter = MagicMock()
+    eng.tts_q = MagicMock(enabled=False)
+    eng._utt_stats = {}
+    eng._utt_speech_end = {}
+    eng.spec_counters = {}
+    eng._draft_mt = None
+    eng._probe_reset = MagicMock()
+    eng.stats = DualTrackStats()
+    eng.reset_utt()
+
+    # 空闲阶段喂 3 块（每块 1600 采样 = 0.1s），分别标记为 1/2/3
+    for val in (0.1, 0.2, 0.3):
+        eng.feed_chunk(np.full(1600, val, dtype=np.float32), allow_async_partial=False)
+    assert eng.buf.size == 0
+    assert eng._pre_samples == 4800
+
+    # 第 4 块开口：endpoint.in_speech 转为 True
+    eng.endpoint.in_speech = True
+    eng.feed_chunk(np.full(1600, 0.4, dtype=np.float32), allow_async_partial=False)
+    arr = eng.buf.asarray()
+    assert arr.size == 6400
+    assert np.isclose(arr[0], 0.1)
+    assert np.isclose(arr[1600], 0.2)
+    assert np.isclose(arr[3200], 0.3)
+    assert np.isclose(arr[4800], 0.4)
+
+    eng.reset_utt()
+    assert eng._pre_samples == 0
+    assert len(eng._pre_buf) == 0
