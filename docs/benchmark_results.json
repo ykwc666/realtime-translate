@@ -1,0 +1,52 @@
+{
+  "generated_at": "2026-12-31 10:31:16",
+  "hardware": "AMD Ryzen 7 4800H (8C/16T, AVX2, Pure CPU, No GPU)",
+  "simulst_local_agreement": {
+    "trajectories": 4,
+    "raw_erased_tokens": 88,
+    "effective_erased_tokens": 5,
+    "flicker_reduction_pct": 94.3,
+    "committed_locks": 4
+  },
+  "glossary_boundary": {
+    "cases": 6,
+    "precision_pct": 100.0,
+    "recall_pct": 100.0,
+    "false_positives": 0
+  },
+  "proactive_agent": {
+    "turns": 16,
+    "trigger_precision_pct": 92.9,
+    "trigger_recall_pct": 100.0,
+    "trigger_f1_pct": 96.3,
+    "actions_extracted": 5,
+    "speaker_attribution_pct": 100.0,
+    "citation_grounding_pct": 100.0,
+    "avg_turn_overhead_ms": 2.32
+  },
+  "cross_meeting_rag": {
+    "queries": 6,
+    "bm25_only": {
+      "recall_at_1_pct": 100.0,
+      "recall_at_3_pct": 100.0,
+      "mrr": 1.0,
+      "avg_ms": 0.34
+    },
+    "hybrid_rrf": {
+      "recall_at_1_pct": 100.0,
+      "recall_at_3_pct": 100.0,
+      "mrr": 1.0,
+      "avg_ms": 0.68
+    }
+  },
+  "verified_audio_models": {
+    "parakeet_tdt_en_wer_pct": 3.7,
+    "sensevoice_en_wer_pct": 6.7,
+    "opus_mt_ct2_p50_ms": 88.4,
+    "hy_mt3_1_8b_p50_ms": 1711.0,
+    "smart_turn_v3_complete_prob": 0.98,
+    "smart_turn_v3_midcut_prob": 0.11,
+    "gtcrn_noise_suppression_db": -35.0,
+    "campplus_diarization_ms": 120.0
+  }
+}

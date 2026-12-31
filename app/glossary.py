@@ -140,7 +140,9 @@ class GlossaryStore:
         direction: str | None = None,
         max_items: int = 12,
     ) -> list[dict[str, str]]:
-        """筛选当前句命中的术语，保持 Prompt 精简。"""
+        """筛选当前句命中的术语，纯 ASCII 术语启用词边界匹配防止 'ai' 误命中 'said'。"""
+        import re
+
         hay = (text or "").lower()
         if not hay:
             return []
@@ -152,7 +154,12 @@ class GlossaryStore:
                 el = e.get("lang") or "any"
                 if dir_norm and el != "any" and el != dir_norm:
                     continue
-                if e["src"].lower() in hay:
+                term_low = e["src"].lower()
+                if term_low.isascii() and re.fullmatch(r"[a-z0-9][a-z0-9_\-\s]*[a-z0-9]?", term_low):
+                    matched = bool(re.search(rf"(?<![a-z0-9_]){re.escape(term_low)}(?![a-z0-9_])", hay))
+                else:
+                    matched = term_low in hay
+                if matched:
                     hits.append(dict(e))
                     if len(hits) >= max_items:
                         break

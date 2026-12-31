@@ -574,6 +574,8 @@ class _Handler(BaseHTTPRequestHandler):
     glossary_store: Any = None
     copilot: Any = None
     memory: Any = None
+    memory_store: Any = None
+    agent: Any = None
     speak_cb: Any = None
 
     def log_message(self, fmt: str, *args) -> None:  # noqa: A003
@@ -660,6 +662,23 @@ class _Handler(BaseHTTPRequestHandler):
             entries = sw.get_full_history() if (sw is not None and hasattr(sw, "get_full_history")) else []
             self._send_json({"entries": entries})
             return
+        if route == "/api/agent/state":
+            ag = self.agent
+            if ag is None:
+                self._send_json(
+                    {
+                        "session_id": "live",
+                        "decisions": [],
+                        "action_items": [],
+                        "open_questions": [],
+                        "pending_terms": [],
+                        "rag_citations": [],
+                        "trigger_log": [],
+                    }
+                )
+                return
+            self._send_json(ag.snapshot())
+            return
         self.send_error(404)
 
     def do_POST(self) -> None:  # noqa: N802
@@ -713,7 +732,66 @@ class _Handler(BaseHTTPRequestHandler):
             mem_updated = 0
             if mem is not None and hasattr(mem, "rename_speaker"):
                 mem_updated = mem.rename_speaker(old_id, new_name)
+            ms = self.memory_store
+            if ms is not None and hasattr(ms, "rename_speaker"):
+                ms.rename_speaker(old_id, new_name)
             self._send_json({"ok": True, "id": old_id, "name": new_name, "memory_updated": mem_updated})
+            return
+        if route == "/api/agent/rag":
+            ms = self.memory_store
+            body = self._read_json_body()
+            query = str(body.get("query") or "").strip()
+            speaker = str(body.get("speaker") or "").strip() or None
+            top_k = int(body.get("top_k") or 5)
+            if ms is None or not query:
+                self._send_json({"hits": []})
+                return
+            hits = ms.search_hybrid(query, speaker=speaker, top_k=top_k)
+            self._send_json(
+                {
+                    "hits": [
+                        {
+                            "session_id": h.session_id,
+                            "utt_id": h.utt_id,
+                            "speaker": h.speaker,
+                            "src": h.src,
+                            "tgt": h.tgt,
+                            "score": h.score,
+                            "citation": h.citation,
+                        }
+                        for h in hits
+                    ]
+                }
+            )
+            return
+        if route == "/api/agent/terms/approve":
+            ag = self.agent
+            body = self._read_json_body()
+            src = str(body.get("src") or "").strip()
+            tgt = str(body.get("tgt") or "").strip() or None
+            if ag is None or not src:
+                self._send_json({"ok": False}, status=400)
+                return
+            self._send_json({"ok": bool(ag.approve_term(src, tgt=tgt))})
+            return
+        if route == "/api/agent/terms/dismiss":
+            ag = self.agent
+            body = self._read_json_body()
+            src = str(body.get("src") or "").strip()
+            if ag is None or not src:
+                self._send_json({"ok": False}, status=400)
+                return
+            self._send_json({"ok": bool(ag.dismiss_term(src))})
+            return
+        if route == "/api/agent/actions/toggle":
+            ag = self.agent
+            body = self._read_json_body()
+            aid = int(body.get("id") or 0)
+            st = str(body.get("status") or "done").strip()
+            if ag is None or aid <= 0:
+                self._send_json({"ok": False}, status=400)
+                return
+            self._send_json({"ok": bool(ag.toggle_action(aid, status=st))})
             return
         if route == "/api/session/summary":
             from app.meeting_copilot import extract_candidate_terms
@@ -849,6 +927,8 @@ def make_server(
     glossary_store: Any = None,
     copilot: Any = None,
     memory: Any = None,
+    memory_store: Any = None,
+    agent: Any = None,
     speak_cb: Any = None,
 ) -> ThreadingHTTPServer:
     cls = type(
@@ -861,6 +941,8 @@ def make_server(
             "glossary_store": glossary_store,
             "copilot": copilot,
             "memory": memory,
+            "memory_store": memory_store,
+            "agent": agent,
             "speak_cb": speak_cb,
         },
     )
@@ -877,6 +959,8 @@ def serve_in_thread(
     glossary_store: Any = None,
     copilot: Any = None,
     memory: Any = None,
+    memory_store: Any = None,
+    agent: Any = None,
     speak_cb: Any = None,
 ) -> tuple[ThreadingHTTPServer, threading.Thread]:
     httpd = make_server(
@@ -888,6 +972,8 @@ def serve_in_thread(
         glossary_store=glossary_store,
         copilot=copilot,
         memory=memory,
+        memory_store=memory_store,
+        agent=agent,
         speak_cb=speak_cb,
     )
     t = threading.Thread(target=httpd.serve_forever, name="subtitle-http", daemon=True)

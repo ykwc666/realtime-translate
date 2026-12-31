@@ -254,11 +254,21 @@ def main(argv: list[str] | None = None) -> int:
     from app.context_memory import DialogueMemory
     from app.event_bus import EventBus
     from app.glossary import GlossaryStore
+    from app.meeting_agent import ProactiveMeetingAgent
     from app.meeting_copilot import MeetingCopilot
+    from app.memory_store import PersistentMemoryStore
 
     event_bus = EventBus()
     memory = DialogueMemory(max_turns=int(getattr(_cfg, "MT_CONTEXT_TURNS", 5)))
     glossary_store = GlossaryStore(getattr(_cfg, "GLOSSARY_PATH", None))
+    memory_store = PersistentMemoryStore()
+    session_tag = _time.strftime("%Y%m%d-%H%M%S")
+    meeting_agent = ProactiveMeetingAgent(
+        session_id=session_tag,
+        event_bus=event_bus,
+        memory_store=memory_store,
+        glossary_store=glossary_store,
+    )
     from app.mt_llm import create_copilot_llm_translator, create_llm_translator, is_hy_mt_model
 
     shared_llm = None
@@ -317,6 +327,8 @@ def main(argv: list[str] | None = None) -> int:
                 glossary_store=glossary_store,
                 copilot=copilot,
                 memory=memory,
+                memory_store=memory_store,
+                agent=meeting_agent,
                 speak_cb=_speak_reply,
             )
             if args.overlay:
@@ -394,6 +406,8 @@ def main(argv: list[str] | None = None) -> int:
                 subtitle_httpd.shutdown()
             except Exception:  # noqa: BLE001
                 pass
+        meeting_agent.close()
+        memory_store.close()
 
 
 if __name__ == "__main__":
