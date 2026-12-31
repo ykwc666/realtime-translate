@@ -45,14 +45,22 @@ class EndpointArbiter:
         self.reset()
 
     def _is_incomplete(
-        self, text: str, force_src_lang: str | None = None
+        self,
+        text: str,
+        force_src_lang: str | None = None,
+        audio=None,  # noqa: ANN001
     ) -> tuple[bool, float, str]:
         """返回 (是否未完, 建议等待窗口秒数, 原因)。"""
         if bool(getattr(config, "ENDPOINT_SEMANTIC_ENABLED", False)):
             try:
-                ass = self._turn_detector.assess(text, force_src_lang=force_src_lang)
+                ass = self._turn_detector.assess(
+                    text, force_src_lang=force_src_lang, audio=audio
+                )
             except TypeError:
-                ass = self._turn_detector.assess(text)
+                try:
+                    ass = self._turn_detector.assess(text, force_src_lang=force_src_lang)
+                except TypeError:
+                    ass = self._turn_detector.assess(text)
             if ass.state == "incomplete":
                 return True, float(ass.recommended_silence_sec), ass.reason
             return False, float(ass.recommended_silence_sec), ass.reason
@@ -94,6 +102,7 @@ class EndpointArbiter:
         now: float | None = None,
         *,
         force_src_lang: str | None = None,
+        audio=None,  # noqa: ANN001
     ) -> ArbiterDecision:
         self._last_text = text or ""
         if not self._candidate or self._cut_done:
@@ -101,7 +110,9 @@ class EndpointArbiter:
         now = time.perf_counter() if now is None else now
         if self._wait_seq is not None and asr_seq <= self._wait_seq and now < self._sync_deadline:
             return ArbiterDecision(ArbiterAction.WAIT_PARTIAL, reason="await_newer_seq")
-        return self._judge_text(self._last_text, now, force_src_lang=force_src_lang)
+        return self._judge_text(
+            self._last_text, now, force_src_lang=force_src_lang, audio=audio
+        )
 
     def tick(
         self,
@@ -110,6 +121,7 @@ class EndpointArbiter:
         now: float | None = None,
         *,
         force_src_lang: str | None = None,
+        audio=None,  # noqa: ANN001
     ) -> ArbiterDecision:
         """持有候选时轮询（无新 partial）。"""
         self._last_text = text or self._last_text
@@ -122,12 +134,14 @@ class EndpointArbiter:
             if self._wait_seq is not None and asr_seq <= self._wait_seq and now < self._sync_deadline:
                 return ArbiterDecision(ArbiterAction.WAIT_PARTIAL, reason="await_newer_seq")
             # sync 超时或 seq 前进 → 判定
-            return self._judge_text(self._last_text, now, force_src_lang=force_src_lang)
+            return self._judge_text(
+                self._last_text, now, force_src_lang=force_src_lang, audio=audio
+            )
 
         # 补全窗
         if now < self._completion_deadline:
             incomplete, _win, _reason = self._is_incomplete(
-                self._last_text, force_src_lang=force_src_lang
+                self._last_text, force_src_lang=force_src_lang, audio=audio
             )
             if not incomplete:
                 return self._cut(forced=False, reason="resolved")
@@ -135,11 +149,15 @@ class EndpointArbiter:
         return self._cut(forced=True, reason="completion_timeout")
 
     def _judge_text(
-        self, text: str, now: float, force_src_lang: str | None = None
+        self,
+        text: str,
+        now: float,
+        force_src_lang: str | None = None,
+        audio=None,  # noqa: ANN001
     ) -> ArbiterDecision:
         self._wait_seq = None
         incomplete, win, reason = self._is_incomplete(
-            text, force_src_lang=force_src_lang
+            text, force_src_lang=force_src_lang, audio=audio
         )
         if incomplete:
             max_rounds = int(getattr(config, "ENDPOINT_COMPLETION_MAX_ROUNDS", 2))

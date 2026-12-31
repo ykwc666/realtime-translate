@@ -40,3 +40,27 @@ def test_arbiter_respects_semantic_flag(monkeypatch) -> None:
     assert dec_hold.action == ArbiterAction.WAIT_COMPLETION
     dec_done = arb.tick("我觉得这个方案挺好的。", asr_seq=3, now=20.2)
     assert dec_done.action == ArbiterAction.CUT
+
+
+def test_whisper_log_mel_shape_and_smart_turn_onnx() -> None:
+    import numpy as np
+    from app.semantic_endpoint import extract_whisper_log_mel
+
+    wav = np.zeros(16000 * 2, dtype=np.float32)
+    feats = extract_whisper_log_mel(wav)
+    assert feats.shape == (1, 80, 800)
+    assert feats.dtype == np.float32
+    assert np.isfinite(feats).all()
+
+    d = SemanticTurnDetector(fast_silence_sec=0.25, normal_silence_sec=0.45, hold_silence_sec=1.0)
+    if d.has_onnx_model():
+        # 中性文本 + 音频 -> 走 Smart Turn ONNX 融合分支并返回 audio_prob
+        ass = d.assess("We discussed the release schedule", audio=wav)
+        assert ass.audio_prob is not None
+        assert 0.0 <= ass.audio_prob <= 1.0
+        assert ass.reason.startswith("smart_turn_")
+        # 同一段音频再次调用命中缓存（infer_count 不涨）
+        c1 = d._onnx_runner.infer_count
+        ass2 = d.assess("We discussed the release schedule", audio=wav)
+        assert ass2.audio_prob == ass.audio_prob
+        assert d._onnx_runner.infer_count == c1

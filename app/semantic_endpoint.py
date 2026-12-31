@@ -1,12 +1,20 @@
-"""语义完整性端点检测器（中英句法/语用完整性快速评估）。
+"""语义完整性端点检测器（文本句法 + Pipecat Smart Turn v3.2 语音原生 ONNX 双模融合）。
 
 默认由 config.ENDPOINT_SEMANTIC_ENABLED 控制开关（False 保持 V2 冻结口径）。
+当 models/smart_turn.onnx 存在且 ENDPOINT_SMART_TURN_ONNX=True 时，对文本中性的停顿
+直接用 Whisper-Tiny 编码器（8MB INT8 ONNX）从原始波形韵律/语调判断“说完没”。
 """
 from __future__ import annotations
 
+import functools
 import re
+import threading
+import time
 from dataclasses import dataclass
 from pathlib import Path
+from typing import Any
+
+import numpy as np
 
 from . import config
 from .mt_policy import is_weekday_incomplete
@@ -141,16 +149,184 @@ _EN_INCOMPLETE_TAIL_PHRASES = (
 _ZH_FINAL_PARTICLE_RE = re.compile(r"[吗呢吧啊啦嘛呀哦噢]$|了$")
 
 
+# ---------------------------------------------------------------------------
+# Pure-NumPy Whisper 80-bin Log-Mel extractor (matches transformers.WhisperFeatureExtractor)
+# Zero transformers import overhead (~3ms on CPU for 8s window).
+# ---------------------------------------------------------------------------
+_WHISPER_SR = 16000
+_WHISPER_N_FFT = 400
+_WHISPER_HOP = 160
+_WHISPER_N_MELS = 80
+_WHISPER_CHUNK_SEC = 8
+_WHISPER_MAX_SAMPLES = _WHISPER_SR * _WHISPER_CHUNK_SEC  # 128_000
+
+
+def _hz_to_mel_slaney(freq: np.ndarray | float) -> np.ndarray:
+    f = np.asarray(freq, dtype=np.float64)
+    min_log_hz = 1000.0
+    min_log_mel = min_log_hz / (200.0 / 3.0)
+    logstep = np.log(6.4) / 27.0
+    linear = f / (200.0 / 3.0)
+    log_part = min_log_mel + np.log(np.maximum(f, min_log_hz) / min_log_hz) / logstep
+    return np.where(f >= min_log_hz, log_part, linear)
+
+
+def _mel_to_hz_slaney(mels: np.ndarray) -> np.ndarray:
+    m = np.asarray(mels, dtype=np.float64)
+    min_log_hz = 1000.0
+    min_log_mel = min_log_hz / (200.0 / 3.0)
+    logstep = np.log(6.4) / 27.0
+    linear = (200.0 / 3.0) * m
+    log_part = min_log_hz * np.exp(logstep * (m - min_log_mel))
+    return np.where(m >= min_log_mel, log_part, linear)
+
+
+@functools.lru_cache(maxsize=2)
+def _whisper_mel_filters(
+    sr: int = _WHISPER_SR, n_fft: int = _WHISPER_N_FFT, n_mels: int = _WHISPER_N_MELS
+) -> np.ndarray:
+    """Slaney-normalized mel filterbank identical to OpenAI Whisper / HF WhisperFeatureExtractor."""
+    n_freqs = n_fft // 2 + 1
+    fft_freqs = np.linspace(0.0, sr / 2.0, n_freqs, dtype=np.float64)
+    min_mel = float(_hz_to_mel_slaney(0.0))
+    max_mel = float(_hz_to_mel_slaney(sr / 2.0))
+    mel_pts = np.linspace(min_mel, max_mel, n_mels + 2, dtype=np.float64)
+    f_pts = _mel_to_hz_slaney(mel_pts)
+    f_diff = np.diff(f_pts)
+    ramps = f_pts[None, :] - fft_freqs[:, None]  # (n_freqs, n_mels + 2)
+    lower = -ramps[:, :-2] / f_diff[:-1]
+    upper = ramps[:, 2:] / f_diff[1:]
+    weights = np.maximum(0.0, np.minimum(lower, upper))  # (n_freqs, n_mels)
+    enorm = 2.0 / (f_pts[2 : n_mels + 2] - f_pts[:n_mels])
+    weights *= enorm[None, :]
+    return weights.T.astype(np.float32)  # (n_mels, n_freqs)
+
+
+@functools.lru_cache(maxsize=2)
+def _whisper_hann_window(n_fft: int = _WHISPER_N_FFT) -> np.ndarray:
+    # Periodic Hann window matching torch.hann_window(400, periodic=True)
+    n = np.arange(n_fft, dtype=np.float64)
+    return (0.5 - 0.5 * np.cos(2.0 * np.pi * n / n_fft)).astype(np.float32)
+
+
+def extract_whisper_log_mel(
+    audio: np.ndarray, *, max_seconds: int = _WHISPER_CHUNK_SEC
+) -> np.ndarray:
+    """提取与 Pipecat Smart Turn v3.2 对齐的 [1, 80, 800] log-mel 特征（左零填充）。"""
+    wav = np.asarray(audio, dtype=np.float32).reshape(-1)
+    max_len = int(max_seconds * _WHISPER_SR)
+    if wav.size > max_len:
+        wav = wav[-max_len:]
+    elif wav.size < max_len:
+        # Smart Turn 约定：最新语音靠右对齐，左侧补零
+        wav = np.pad(wav, (max_len - wav.size, 0), mode="constant")
+
+    # Reflect-pad by n_fft // 2 on both sides (matches torch.stft center=True)
+    pad = _WHISPER_N_FFT // 2
+    padded = np.pad(wav, (pad, pad), mode="reflect")
+    # Frame into (n_frames, n_fft) using stride_tricks (drop last frame to match Whisper 800 frames)
+    n_frames = 1 + (padded.size - _WHISPER_N_FFT) // _WHISPER_HOP
+    n_frames = min(n_frames, max_len // _WHISPER_HOP)
+    stride = padded.strides[0]
+    frames = np.lib.stride_tricks.as_strided(
+        padded,
+        shape=(n_frames, _WHISPER_N_FFT),
+        strides=(stride * _WHISPER_HOP, stride),
+    )
+    windowed = frames * _whisper_hann_window(_WHISPER_N_FFT)[None, :]
+    spec = np.fft.rfft(windowed, n=_WHISPER_N_FFT, axis=1)
+    magnitudes = (spec.real * spec.real + spec.imag * spec.imag).T  # (201, n_frames)
+    mel_spec = _whisper_mel_filters() @ magnitudes  # (80, n_frames)
+    log_spec = np.log10(np.maximum(mel_spec, 1e-10))
+    log_spec = np.maximum(log_spec, log_spec.max() - 8.0)
+    log_spec = (log_spec + 4.0) / 4.0
+    return log_spec[None, :, :].astype(np.float32)
+
+
+class SmartTurnOnnxRunner:
+    """线程安全的 Pipecat Smart Turn v3.2 CPU ONNX 推理封装（带最近推理结果缓存）。"""
+
+    def __init__(self, model_path: Path, *, num_threads: int | None = None) -> None:
+        self.model_path = Path(model_path)
+        self.num_threads = int(
+            num_threads
+            if num_threads is not None
+            else getattr(config, "ENDPOINT_SMART_TURN_THREADS", 2)
+        )
+        self._lock = threading.Lock()
+        self._session: Any = None
+        self._input_name: str = "input_features"
+        self._load_failed = False
+        self._cache_key: tuple[int, int] | None = None
+        self._cache_prob: float | None = None
+        self.infer_count: int = 0
+        self.last_ms: float = 0.0
+
+    def _ensure_session(self) -> Any | None:
+        if self._session is not None:
+            return self._session
+        if self._load_failed or not self.model_path.is_file():
+            return None
+        try:
+            import onnxruntime as ort
+
+            so = ort.SessionOptions()
+            so.execution_mode = ort.ExecutionMode.ORT_SEQUENTIAL
+            so.inter_op_num_threads = 1
+            so.intra_op_num_threads = max(1, self.num_threads)
+            so.graph_optimization_level = ort.GraphOptimizationLevel.ORT_ENABLE_ALL
+            sess = ort.InferenceSession(
+                str(self.model_path), sess_options=so, providers=["CPUExecutionProvider"]
+            )
+            self._input_name = sess.get_inputs()[0].name
+            self._session = sess
+            print(
+                f"[smart-turn] ONNX 就绪 ({self.model_path.name}, threads={self.num_threads})",
+                flush=True,
+            )
+            return self._session
+        except Exception as exc:  # noqa: BLE001
+            self._load_failed = True
+            print(f"[smart-turn] 加载失败，回退纯文本规则: {exc}")
+            return None
+
+    def predict(self, audio: np.ndarray) -> float | None:
+        wav = np.asarray(audio, dtype=np.float32).reshape(-1)
+        if wav.size < int(0.35 * _WHISPER_SR):
+            return None
+        # 缓存键：按 ~100ms 粒度 + 尾段峰值哈希，避免同一静音停顿内反复 tick 重复跑 ONNX
+        tail_sig = int(round(float(np.max(np.abs(wav[-1600:]))) * 1000))
+        key = (wav.size // 1600, tail_sig)
+        with self._lock:
+            if self._cache_key == key and self._cache_prob is not None:
+                return self._cache_prob
+            sess = self._ensure_session()
+            if sess is None:
+                return None
+            t0 = time.perf_counter()
+            feats = extract_whisper_log_mel(wav)
+            out = sess.run(None, {self._input_name: feats})
+            raw = float(np.asarray(out[0]).reshape(-1)[0])
+            # Smart Turn v3.2 输出已在 [0, 1]（带 sigmoid），做安全钳位
+            prob = max(0.0, min(1.0, raw))
+            self.last_ms = (time.perf_counter() - t0) * 1000.0
+            self.infer_count += 1
+            self._cache_key = key
+            self._cache_prob = prob
+            return prob
+
+
 @dataclass(frozen=True)
 class TurnAssessment:
     completeness: float  # 0.0 (clearly incomplete) .. 1.0 (clearly complete)
     state: str  # complete | incomplete | uncertain
     recommended_silence_sec: float
     reason: str
+    audio_prob: float | None = None
 
 
 class SemanticTurnDetector:
-    """中英语义端点评估器（支持未来 drop-in ONNX Smart-Turn 模型）。"""
+    """中英语义端点评估器（文本快速规则 + Pipecat Smart Turn v3.2 音频原生 ONNX 融合）。"""
 
     def __init__(
         self,
@@ -159,6 +335,7 @@ class SemanticTurnDetector:
         normal_silence_sec: float | None = None,
         hold_silence_sec: float | None = None,
         onnx_path: Path | None = None,
+        use_onnx: bool | None = None,
     ) -> None:
         self._fast = float(
             fast_silence_sec
@@ -175,20 +352,34 @@ class SemanticTurnDetector:
             if hold_silence_sec is not None
             else max(0.95, float(getattr(config, "ENDPOINT_COMPLETION_WINDOW_SEC", 0.95)))
         )
-        self._onnx_path = onnx_path or (config.MODELS_DIR / "smart_turn.onnx")
-        self._onnx_session = None
+        self._onnx_path = Path(onnx_path) if onnx_path is not None else (config.MODELS_DIR / "smart_turn.onnx")
+        self._use_onnx = (
+            bool(use_onnx)
+            if use_onnx is not None
+            else bool(getattr(config, "ENDPOINT_SMART_TURN_ONNX", True))
+        )
+        self._onnx_runner: SmartTurnOnnxRunner | None = (
+            SmartTurnOnnxRunner(self._onnx_path) if self._use_onnx else None
+        )
 
     def has_onnx_model(self) -> bool:
         return self._onnx_path.is_file()
 
     def assess(
-        self, text: str, *, force_src_lang: str | None = None
+        self,
+        text: str,
+        *,
+        force_src_lang: str | None = None,
+        audio: np.ndarray | None = None,
     ) -> TurnAssessment:
         t = (text or "").strip()
         if not t:
-            return TurnAssessment(0.5, "uncertain", self._normal, "empty")
+            return self._maybe_fuse_audio(
+                TurnAssessment(0.5, "uncertain", self._normal, "empty"),
+                audio=audio,
+            )
 
-        # 1) 兼容「星期」白名单未完检测
+        # 1) 兼容「星期」白名单未完检测（硬约束，不被声学覆盖）
         if is_weekday_incomplete(t):
             return TurnAssessment(0.1, "incomplete", self._hold, "weekday_incomplete")
 
@@ -201,9 +392,51 @@ class SemanticTurnDetector:
         if force_src_lang == "en" and not re.search(r"[A-Za-z]", no_punct):
             return TurnAssessment(0.5, "uncertain", self._normal, "en_non_latin_noise")
 
-        if has_cjk:
-            return self._assess_zh(core, no_punct)
-        return self._assess_en(core, no_punct)
+        text_ass = self._assess_zh(core, no_punct) if has_cjk else self._assess_en(core, no_punct)
+        if text_ass.state != "uncertain":
+            # 文本已高置信判定（明确完整短句/终结标点或明确悬空连词）→ 0ms 返回，不烧 ONNX
+            return text_ass
+        return self._maybe_fuse_audio(text_ass, audio=audio)
+
+    def _maybe_fuse_audio(
+        self, text_ass: TurnAssessment, *, audio: np.ndarray | None
+    ) -> TurnAssessment:
+        if (
+            audio is None
+            or not self._use_onnx
+            or self._onnx_runner is None
+            or not bool(getattr(config, "ENDPOINT_SMART_TURN_ONNX", True))
+            or not self.has_onnx_model()
+        ):
+            return text_ass
+        prob = self._onnx_runner.predict(audio)
+        if prob is None:
+            return text_ass
+        complete_thr = float(getattr(config, "ENDPOINT_SMART_TURN_COMPLETE_THR", 0.65))
+        incomplete_thr = float(getattr(config, "ENDPOINT_SMART_TURN_INCOMPLETE_THR", 0.25))
+        if prob >= complete_thr:
+            return TurnAssessment(
+                completeness=prob,
+                state="complete",
+                recommended_silence_sec=self._fast,
+                reason=f"smart_turn_complete:{prob:.2f}",
+                audio_prob=prob,
+            )
+        if prob <= incomplete_thr:
+            return TurnAssessment(
+                completeness=prob,
+                state="incomplete",
+                recommended_silence_sec=self._hold,
+                reason=f"smart_turn_incomplete:{prob:.2f}",
+                audio_prob=prob,
+            )
+        return TurnAssessment(
+            completeness=prob,
+            state="uncertain",
+            recommended_silence_sec=self._normal,
+            reason=f"smart_turn_neutral:{prob:.2f}",
+            audio_prob=prob,
+        )
 
     def _assess_zh(self, core: str, no_punct: str) -> TurnAssessment:
         if no_punct in _ZH_COMPLETE_SHORT:
@@ -234,5 +467,5 @@ class SemanticTurnDetector:
             )
         if core.endswith((",", ";", ":")):
             return TurnAssessment(0.25, "incomplete", self._hold, "en_open_comma")
-        # 不再用粗暴的 len(words) >= 5 判完整，防止英文句中换气被砍成残句
+        # 不再用粗暴的 len(words) >= 5 判完整，防止英文句中换气被砍成残句；交由 Smart Turn 韵律裁决
         return TurnAssessment(0.55, "uncertain", self._normal, "en_neutral")

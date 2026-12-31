@@ -1111,9 +1111,14 @@ class DualTrackEngine:
                 with self._lock:
                     self.tracker.update(text, seq=seq)
             if self._holding_cut:
+                buf_audio = self.buf.asarray() if self.buf.size > 0 else None
                 try:
                     dec = self.arbiter.on_partial(
-                        text, seq, now=time.perf_counter(), force_src_lang=self.force_src_lang
+                        text,
+                        seq,
+                        now=time.perf_counter(),
+                        force_src_lang=self.force_src_lang,
+                        audio=buf_audio,
                     )
                 except TypeError:
                     dec = self.arbiter.on_partial(text, seq, now=time.perf_counter())
@@ -1740,12 +1745,14 @@ class DualTrackEngine:
             ):
                 held = self._force_hold_cut("hold_timeout")
             else:
+                buf_audio = self.buf.asarray() if self.buf.size > 0 else None
                 try:
                     dec = self.arbiter.tick(
                         self._last_partial_text,
                         self._asr_seq,
                         now=now,
                         force_src_lang=self.force_src_lang,
+                        audio=buf_audio,
                     )
                 except TypeError:
                     dec = self.arbiter.tick(
@@ -1941,15 +1948,16 @@ class DualTrackEngine:
                 sil_now = self._trailing_silence_sec()
                 if sil_now >= fast_sil:
                     td = getattr(self.arbiter, "_turn_detector", None)
+                    audio_fast = self.buf.asarray()
                     if (
                         td is not None
                         and td.assess(
                             self._last_partial_text,
                             force_src_lang=self.force_src_lang,
+                            audio=audio_fast,
                         ).state
                         == "complete"
                     ):
-                        audio_fast = self.buf.asarray()
                         if audio_fast.size >= int(
                             float(getattr(config, "MIN_SPEECH_SEC", 0.55))
                             * config.SAMPLE_RATE
