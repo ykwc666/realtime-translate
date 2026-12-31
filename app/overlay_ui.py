@@ -155,7 +155,11 @@ class OverlayApp:
                 text=f"BabelLive · {'穿透中 (Ctrl+Shift+T 解锁)' if on else self.vm.status_line}"
             )
 
-        # 独立 Copilot 浮层卡片（绝不覆写对方字幕）
+        def _hide_copilot() -> None:
+            copilot_frame.pack_forget()
+            root.geometry(f"{w}x{h}")
+
+        # 独立 Copilot 浮层卡片（绝不覆写对方字幕，打开时自动增高窗口防遮挡）
         copilot_frame = tk.Frame(root, bg="#182233", bd=1, relief="solid")
         cp_head = tk.Frame(copilot_frame, bg="#182233")
         cp_head.pack(fill="x", padx=6, pady=(4, 0))
@@ -166,30 +170,94 @@ class OverlayApp:
         tk.Button(
             cp_head,
             text="关闭",
-            command=copilot_frame.pack_forget,
+            command=_hide_copilot,
             bg="#182233",
             fg="#9ca3af",
             bd=0,
             font=("Microsoft YaHei", 8),
         ).pack(side="right")
-        lbl_cp_body = tk.Label(
-            copilot_frame,
-            text="",
-            fg="#e5e7eb",
-            bg="#182233",
-            anchor="w",
-            justify="left",
-            wraplength=wrap_w - 20,
-            font=("Microsoft YaHei", 10),
-        )
-        lbl_cp_body.pack(fill="x", padx=8, pady=(2, 6))
+        cp_body = tk.Frame(copilot_frame, bg="#182233")
+        cp_body.pack(fill="x", padx=8, pady=(2, 6))
 
-        def _show_copilot(title: str, body_txt: str) -> None:
+        def _speak_text(text_to_say: str) -> None:
+            def _w() -> None:
+                try:
+                    req = urllib.request.Request(
+                        f"{self.server_url}/api/copilot/speak",
+                        method="POST",
+                        data=json.dumps({"text": text_to_say, "lang": "en"}).encode("utf-8"),
+                        headers={"Content-Type": "application/json"},
+                    )
+                    with _local_open(req, timeout=8.0):
+                        pass
+                except Exception:  # noqa: BLE001
+                    pass
+
+            threading.Thread(target=_w, daemon=True).start()
+
+        def _copy_text(text_to_copy: str) -> None:
+            try:
+                root.clipboard_clear()
+                root.clipboard_append(text_to_copy)
+                lbl_status.config(text="BabelLive · 已复制回复到剪贴板")
+            except Exception:  # noqa: BLE001
+                pass
+
+        def _show_copilot(title: str, body_txt: str = "", replies: list[dict[str, Any]] | None = None) -> None:
             self.vm.copilot_title = title
             self.vm.copilot_text = body_txt
             lbl_cp_title.config(text=title)
-            lbl_cp_body.config(text=body_txt)
+            for child in cp_body.winfo_children():
+                child.destroy()
+            if replies:
+                for r in replies[:3]:
+                    rtxt = str(r.get("text") or "").strip()
+                    style = str(r.get("style") or "reply")
+                    row = tk.Frame(cp_body, bg="#182233")
+                    row.pack(fill="x", pady=2)
+                    tk.Label(
+                        row,
+                        text=f"[{style}] {rtxt}",
+                        fg="#e5e7eb",
+                        bg="#182233",
+                        anchor="w",
+                        justify="left",
+                        wraplength=max(240, wrap_w - 130),
+                        font=("Microsoft YaHei", 9),
+                    ).pack(side="left", fill="x", expand=True)
+                    tk.Button(
+                        row,
+                        text="播报",
+                        command=lambda t=rtxt: _speak_text(t),
+                        bg="#233148",
+                        fg="#93c5fd",
+                        bd=0,
+                        padx=5,
+                        font=("Microsoft YaHei", 8),
+                    ).pack(side="right", padx=2)
+                    tk.Button(
+                        row,
+                        text="复制",
+                        command=lambda t=rtxt: _copy_text(t),
+                        bg="#233148",
+                        fg="#a7f3d0",
+                        bd=0,
+                        padx=5,
+                        font=("Microsoft YaHei", 8),
+                    ).pack(side="right", padx=2)
+            else:
+                tk.Label(
+                    cp_body,
+                    text=body_txt,
+                    fg="#e5e7eb",
+                    bg="#182233",
+                    anchor="w",
+                    justify="left",
+                    wraplength=wrap_w - 20,
+                    font=("Microsoft YaHei", 10),
+                ).pack(fill="x")
             copilot_frame.pack(fill="x", padx=12, pady=(4, 0), before=body)
+            root.geometry(f"{w}x{h + 135}")
 
         def _post_copilot(ep: str) -> None:
             def _worker() -> None:
@@ -200,28 +268,48 @@ class OverlayApp:
                         data=b"{}",
                         headers={"Content-Type": "application/json"},
                     )
-                    with _local_open(req, timeout=22.0) as resp:
+                    with _local_open(req, timeout=25.0) as resp:
                         data = json.loads(resp.read().decode("utf-8"))
+                    mode_tag = "🧠本地LLM" if data.get("used_llm") else "⚡离线回退"
                     if "summary" in data:
-                        title = "BabelLive · 2 分钟摘要"
-                        txt = str(data.get("summary") or "暂无内容")
+                        title = f"BabelLive · 2 分钟摘要 ({mode_tag})"
+                        parts = [str(data.get("summary") or "暂无内容")]
+                        oqs = data.get("open_questions") or []
+                        if oqs:
+                            parts.append("待确认: " + "；".join(str(x) for x in oqs[:3]))
+                        txt = "\n".join(parts)
+                        root.after(0, lambda ti=title, t=txt: _show_copilot(ti, body_txt=t))
                     else:
-                        title = "BabelLive · 3 条英文回复建议"
+                        title = f"BabelLive · 3 条英文回复建议 ({mode_tag})"
                         rs = data.get("replies") or []
-                        txt = (
-                            "\n".join(f"[{r.get('style', 'reply')}] {r.get('text', '')}" for r in rs)
-                            if rs
-                            else "暂无建议"
-                        )
-                    root.after(0, lambda ti=title, t=txt: _show_copilot(ti, t))
+                        if rs:
+                            root.after(0, lambda ti=title, items=rs: _show_copilot(ti, replies=items))
+                        else:
+                            root.after(0, lambda ti=title: _show_copilot(ti, body_txt="暂无建议"))
                 except Exception as exc:  # noqa: BLE001
                     root.after(0, lambda e=exc: lbl_status.config(text=f"BabelLive · Copilot失败: {e}"))
 
             threading.Thread(target=_worker, daemon=True).start()
 
+        def _open_web() -> None:
+            import webbrowser
+
+            webbrowser.open(self.server_url)
+
+        def _cycle_opacity() -> None:
+            nxt = 0.72 if self.vm.opacity > 0.85 else (0.98 if self.vm.opacity < 0.80 else 0.90)
+            self.vm.set_opacity(nxt)
+            root.attributes("-alpha", self.vm.opacity)
+
         tk.Button(header, text="×", command=root.destroy, bg="#161c26", fg="#f87171", bd=0).pack(
             side="right", padx=6
         )
+        tk.Button(
+            header, text="↗网页", command=_open_web, bg="#161c26", fg="#a7f3d0", bd=0
+        ).pack(side="right", padx=4)
+        tk.Button(
+            header, text="透明", command=_cycle_opacity, bg="#161c26", fg="#d1d5db", bd=0
+        ).pack(side="right", padx=4)
         tk.Button(
             header,
             text="3回复",
@@ -303,7 +391,12 @@ class OverlayApp:
         def _refresh_ui() -> None:
             if not self.vm.click_through:
                 lbl_status.config(text=f"BabelLive · {self.vm.status_line}")
-            lbl_peer.config(text=f"[对方] {self.vm.peer_text}" if self.vm.peer_text else "")
+            if self.vm.peer_text:
+                # 若已自带 CAM++ 说话人标签（如 [Peer-1] 或 [Alex]），不再重复拼 [对方]
+                pt = self.vm.peer_text if self.vm.peer_text.startswith("[") else f"[对方] {self.vm.peer_text}"
+            else:
+                pt = ""
+            lbl_peer.config(text=pt)
             lbl_peer_sub.config(text=self.vm.peer_sub)
             lbl_me.config(text=f"[我] {self.vm.me_text}" if self.vm.me_text else "")
             lbl_me_sub.config(text=self.vm.me_sub)

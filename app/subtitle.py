@@ -35,8 +35,8 @@ from .event_bus import (
 DEFAULT_SUBTITLE_PATH = Path(config.ROOT) / "data" / "live" / "subtitle.json"
 # 含 last 共 6 条：页面跳过 last.t 后历史最多仍显示 5 条
 _HISTORY_MAX = 6
-_HISTORY_DISK_MAX = 30
-_SESSION_HISTORY_MAX = 500
+_HISTORY_DISK_MAX = 40
+_SESSION_HISTORY_MAX = 5000
 _IDLE_GAP_SEC = 3.0
 _QUEUE_MAX = 32
 
@@ -64,6 +64,8 @@ class SubtitleState:
     history: list[dict[str, Any]] = field(default_factory=list)
     partials: dict[str, dict[str, str]] = field(default_factory=dict)
     ready: dict[str, str] = field(default_factory=dict)
+    speakers: dict[str, str] = field(default_factory=dict)
+    telemetry: dict[str, Any] = field(default_factory=dict)
 
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)
@@ -129,6 +131,8 @@ class SubtitleWriter:
         self._full_history: list[dict[str, Any]] = []
         self._partials: dict[str, dict[str, str]] = {}
         self._ready: dict[str, str] = {}
+        self._speaker_aliases: dict[str, str] = {}
+        self._telemetry: dict[str, Any] = {}
         self._t_seq = 0  # 保证 final.t 唯一（页面按 t 跳过 last）
         self._closed = False
         self._snap_lock = threading.Lock()
@@ -188,7 +192,7 @@ class SubtitleWriter:
             self._wake.set()
             return
         kind = item[0]
-        if kind in ("idle", "ready", "final_ch"):
+        if kind in ("idle", "ready", "final_ch", "rename_speaker"):
             self._ctrl_q.put(item)
             self._wake.set()
             return
@@ -197,6 +201,8 @@ class SubtitleWriter:
                 self._vol_speaking[str(item[1])] = item
             elif kind == "draft_ch":
                 self._vol_draft[str(item[1])] = item
+            elif kind == "telemetry":
+                self._vol_speaking["__telemetry__"] = item
             elif kind == "refine_ch":
                 key = (str(item[2]), int(item[1]))
                 prev = self._vol_refine.get(key)
@@ -303,6 +309,15 @@ class SubtitleWriter:
         with self._snap_lock:
             return [dict(e) for e in self._full_history]
 
+    def rename_speaker(self, old_id: str, new_name: str) -> None:
+        old = str(old_id or "").strip()
+        new = str(new_name or "").strip()
+        if old and new:
+            self._offer(("rename_speaker", old, new, time.time()))
+
+    def set_telemetry(self, **kwargs: Any) -> None:
+        self._offer(("telemetry", dict(kwargs), time.time()))
+
     def set_ready(self, component: str, status: str) -> None:
         self._offer(("ready", str(component), str(status), time.time()))
 
@@ -366,6 +381,8 @@ class SubtitleWriter:
             history=list(self._history),
             partials={},
             ready=dict(self._ready),
+            speakers=dict(self._speaker_aliases),
+            telemetry=dict(self._telemetry),
         )
         self._publish_state(st)
 
@@ -429,6 +446,48 @@ class SubtitleWriter:
             idle_deadline = None
             cur_state = "idle"
             self._emit_idle(float(item[1]))
+        elif kind == "telemetry":
+            patch, ts = item[1], float(item[2])
+            self._telemetry.update(patch)
+            st = SubtitleState(
+                ts=ts,
+                state=cur_state,
+                partial_zh=self._active_partial_text() if cur_state == "speaking" else "",
+                last=self._last,
+                history=list(self._history),
+                partials={k: dict(v) for k, v in self._partials.items()},
+                ready=dict(self._ready),
+                speakers=dict(self._speaker_aliases),
+                telemetry=dict(self._telemetry),
+            )
+            self._publish_state(st)
+        elif kind == "rename_speaker":
+            old_id, new_name, ts = str(item[1]), str(item[2]), float(item[3])
+            self._speaker_aliases[old_id] = new_name
+            for e in self._history:
+                if e.get("speaker") == old_id or e.get("speaker_raw") == old_id:
+                    e.setdefault("speaker_raw", old_id)
+                    e["speaker"] = new_name
+            if self._last and (self._last.get("speaker") == old_id or self._last.get("speaker_raw") == old_id):
+                self._last.setdefault("speaker_raw", old_id)
+                self._last["speaker"] = new_name
+            with self._snap_lock:
+                for e in self._full_history:
+                    if e.get("speaker") == old_id or e.get("speaker_raw") == old_id:
+                        e.setdefault("speaker_raw", old_id)
+                        e["speaker"] = new_name
+            st = SubtitleState(
+                ts=ts,
+                state=cur_state,
+                partial_zh=self._active_partial_text() if cur_state == "speaking" else "",
+                last=self._last,
+                history=list(self._history),
+                partials={k: dict(v) for k, v in self._partials.items()},
+                ready=dict(self._ready),
+                speakers=dict(self._speaker_aliases),
+                telemetry=dict(self._telemetry),
+            )
+            self._publish_state(st)
         elif kind == "ready":
             _comp, _st, ts = item[1], item[2], float(item[3])
             self._ready[_comp] = _st
@@ -440,6 +499,8 @@ class SubtitleWriter:
                 history=list(self._history),
                 partials={k: dict(v) for k, v in self._partials.items()},
                 ready=dict(self._ready),
+                speakers=dict(self._speaker_aliases),
+                telemetry=dict(self._telemetry),
             )
             self._publish_state(st)
         elif kind == "speaking_ch":
@@ -448,11 +509,18 @@ class SubtitleWriter:
             cur_state = "speaking"
             prev = self._partials.get(ch) or {}
             kept_draft = draft_tgt if draft_tgt else (prev.get("draft_tgt") or "")
-            self._partials[ch] = {
+            p_obj: dict[str, str] = {
                 "text": text,
                 "src_lang": src_lang,
                 "draft_tgt": kept_draft,
             }
+            # 保留 LocalAgreement-2 锁定前缀与未定尾部，绝不被后续 ASR partial 擦除！
+            if not draft_tgt:
+                if prev.get("committed_tgt"):
+                    p_obj["committed_tgt"] = prev["committed_tgt"]
+                if prev.get("provisional_tgt"):
+                    p_obj["provisional_tgt"] = prev["provisional_tgt"]
+            self._partials[ch] = p_obj
             st = SubtitleState(
                 ts=ts,
                 state="speaking",
@@ -461,6 +529,8 @@ class SubtitleWriter:
                 history=list(self._history),
                 partials={k: dict(v) for k, v in self._partials.items()},
                 ready=dict(self._ready),
+                speakers=dict(self._speaker_aliases),
+                telemetry=dict(self._telemetry),
             )
             self._publish_state(st)
         elif kind == "draft_ch":
@@ -485,6 +555,8 @@ class SubtitleWriter:
                 history=list(self._history),
                 partials={k: dict(v) for k, v in self._partials.items()},
                 ready=dict(self._ready),
+                speakers=dict(self._speaker_aliases),
+                telemetry=dict(self._telemetry),
             )
             self._publish_state(st)
         elif kind == "final_ch":
@@ -498,7 +570,8 @@ class SubtitleWriter:
             )
             utt_id = int(item[7]) if len(item) > 7 else 0
             provisional = bool(item[8]) if len(item) > 8 else False
-            speaker = str(item[9]).strip() if len(item) > 9 else ""
+            speaker_raw = str(item[9]).strip() if len(item) > 9 else ""
+            speaker_disp = self._speaker_aliases.get(speaker_raw, speaker_raw) if speaker_raw else ""
             self._t_seq += 1
             ts = ts + self._t_seq * 1e-6
             zh, en, s_lang, t_lang = _normalize_bilingual(src, tgt, src_lang, tgt_lang)
@@ -516,8 +589,9 @@ class SubtitleWriter:
                 entry["utt_id"] = utt_id
             if provisional:
                 entry["provisional"] = True
-            if speaker:
-                entry["speaker"] = speaker
+            if speaker_disp:
+                entry["speaker"] = speaker_disp
+                entry["speaker_raw"] = speaker_raw
             self._partials.pop(ch, None)
             self._last = entry
             self._history = [entry, *self._history][:_HISTORY_DISK_MAX]
@@ -531,9 +605,11 @@ class SubtitleWriter:
                 state="final",
                 partial_zh="",
                 last=self._last,
-                history=list(self._history[:_HISTORY_MAX]),
+                history=list(self._history),
                 partials={k: dict(v) for k, v in self._partials.items()},
                 ready=dict(self._ready),
+                speakers=dict(self._speaker_aliases),
+                telemetry=dict(self._telemetry),
             )
             self._publish_state(st)
             idle_deadline = time.time() + _IDLE_GAP_SEC
@@ -578,9 +654,11 @@ class SubtitleWriter:
                     state=cur_state,
                     partial_zh=self._active_partial_text() if cur_state == "speaking" else "",
                     last=self._last,
-                    history=list(self._history[:_HISTORY_MAX]),
+                    history=list(self._history),
                     partials={k: dict(v) for k, v in self._partials.items()},
                     ready=dict(self._ready),
+                    speakers=dict(self._speaker_aliases),
+                    telemetry=dict(self._telemetry),
                 )
                 self._publish_state(st)
         return cur_state, idle_deadline

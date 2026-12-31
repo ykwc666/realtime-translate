@@ -316,6 +316,7 @@ def main(argv: list[str] | None = None) -> int:
                 event_bus=event_bus,
                 glossary_store=glossary_store,
                 copilot=copilot,
+                memory=memory,
                 speak_cb=_speak_reply,
             )
             if args.overlay:

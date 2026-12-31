@@ -1,15 +1,19 @@
-"""本机双语双通道字幕与控制服务（标准库 ThreadingHTTPServer，零外部依赖）。
+"""本机双语双通道字幕与会议控制服务（标准库 ThreadingHTTPServer，零外部依赖）。
 
-  GET  /                    双人对话气泡 UI（SSE 实时推流 + 就绪灯 + 搜索/导出 + 术语/Copilot 抽屉）
-  GET  /events              Server-Sent Events 实时推送（<5ms，替代 150ms 文件轮询）
-  GET  /state               当前字幕状态 JSON（优先直读内存快照）
-  GET  /api/devices         枚举麦克风 / WASAPI 环回 / 播放设备
-  GET  /api/glossary        列出术语表（Milestone 3 注入 GlossaryStore）
-  POST /api/glossary        新增/更新术语
-  DELETE /api/glossary      删除术语
-  POST /api/copilot/summary 总结最近 2 分钟对话（Milestone 5 注入 MeetingCopilot）
-  POST /api/copilot/replies 生成 3 条英文回复建议
-  POST /api/copilot/speak   可选 TTS 播报选中的回复
+  GET  /                              双人对话气泡 UI（SSE 实时推流 + CAM++ 多人彩标改名 + LA-2 防闪烁 + 搜索/多格式导出 + 术语/Copilot/会后复盘抽屉）
+  GET  /events                        Server-Sent Events 实时推送（<5ms）
+  GET  /state                         当前字幕状态 JSON（直读内存快照）
+  GET  /api/devices                   枚举麦克风 / WASAPI 环回 / 播放设备
+  GET  /api/history                   完整会话历史（最多 5000 条）
+  GET  /api/glossary                  列出术语表
+  POST /api/glossary                  新增/更新术语
+  DELETE /api/glossary                删除术语
+  POST /api/glossary/apply-suggestions 一键采纳候选术语飞轮入库
+  POST /api/speakers/rename           实时重命名说话人（Peer-1 → Alex，同步追溯历史与 Copilot 记忆）
+  POST /api/copilot/summary           总结最近 2 分钟对话
+  POST /api/copilot/replies           生成 3 条英文回复建议
+  POST /api/copilot/speak             可选 TTS 播报选中的回复
+  POST /api/session/summary           一键生成当前会话纪要、决策、行动项与候选术语
 """
 from __future__ import annotations
 
@@ -34,7 +38,7 @@ _HTML = r"""<!DOCTYPE html>
 <head>
 <meta charset="utf-8"/>
 <meta name="viewport" content="width=device-width, initial-scale=1"/>
-<title>BabelLive — 实时双语对话字幕</title>
+<title>BabelLive — 实时双语对话与会议副驾驶</title>
 <style>
   :root {
     color-scheme: dark;
@@ -59,11 +63,12 @@ _HTML = r"""<!DOCTYPE html>
   .layout { display: flex; flex-direction: column; height: 100%; }
   .topbar {
     display: flex; align-items: center; justify-content: space-between;
-    gap: 12px; padding: 8px 16px;
+    gap: 10px; padding: 8px 14px;
     background: var(--surface);
     border-bottom: 1px solid #242b38;
     font-size: 12px;
     flex-shrink: 0;
+    flex-wrap: wrap;
   }
   .pills { display: flex; gap: 6px; flex-wrap: wrap; align-items: center; }
   .pill {
@@ -75,14 +80,18 @@ _HTML = r"""<!DOCTYPE html>
   .pill.ready .dot { background: var(--ok); }
   .pill.loading .dot { background: var(--warn); }
   .pill.error .dot { background: var(--err); }
-  .tools { display: flex; gap: 6px; align-items: center; }
-  .tools input {
+  .vu-wrap { display: inline-flex; align-items: center; gap: 4px; padding: 2px 8px; border-radius: 999px; background: #1c222e; color: var(--muted); }
+  .vu-bar { width: 32px; height: 6px; border-radius: 3px; background: #0d1117; overflow: hidden; }
+  .vu-fill { height: 100%; width: 0%; background: var(--ok); transition: width 120ms linear; }
+  .tools { display: flex; gap: 6px; align-items: center; flex-wrap: wrap; }
+  .tools input, .tools select {
     background: #0f131a; border: 1px solid #2c3444; border-radius: 6px;
-    color: #e5e7eb; padding: 4px 8px; font-size: 12px; width: 140px;
+    color: #e5e7eb; padding: 4px 8px; font-size: 12px;
   }
+  .tools input { width: 132px; }
   .btn {
     background: #232a36; border: 1px solid #30394b; border-radius: 6px;
-    color: #e5e7eb; padding: 4px 10px; font-size: 12px; cursor: pointer;
+    color: #e5e7eb; padding: 4px 9px; font-size: 12px; cursor: pointer;
   }
   .btn:hover { background: #2c3545; }
   .btn.active { border-color: var(--accent); color: var(--accent); }
@@ -92,50 +101,70 @@ _HTML = r"""<!DOCTYPE html>
     display: flex; flex-direction: column; gap: 12px;
   }
   .bubble {
-    max-width: 78%; padding: 10px 14px; border-radius: 14px;
+    max-width: 80%; padding: 10px 14px; border-radius: 14px;
     display: flex; flex-direction: column; gap: 4px;
-    line-height: 1.4;
+    line-height: 1.45;
     border: 1px solid transparent;
+    user-select: text;
   }
   .bubble.me { align-self: flex-end; background: var(--me-bg); border-bottom-right-radius: 4px; }
   .bubble.peer { align-self: flex-start; background: var(--peer-bg); border-bottom-left-radius: 4px; }
-  .bubble.live { border-style: dashed; border-color: #3a465c; opacity: 0.9; }
-  .meta { font-size: 11px; color: var(--muted); display: flex; gap: 8px; }
-  .src { font-size: clamp(18px, 2.2vw, 28px); font-weight: 600; word-break: break-word; }
-  .tgt { font-size: clamp(16px, 1.9vw, 24px); color: #dbeafe; word-break: break-word; }
+  .bubble.live { border-style: dashed; border-color: #3a465c; opacity: 0.94; }
+  .meta { font-size: 11px; color: var(--muted); display: flex; gap: 8px; align-items: center; }
+  .spk-badge {
+    padding: 1px 7px; border-radius: 999px; font-weight: 600; cursor: pointer;
+    background: rgba(79, 163, 255, 0.16); color: #93c5fd; border: 1px solid rgba(79, 163, 255, 0.35);
+  }
+  .spk-badge.c1 { background: rgba(52, 211, 153, 0.15); color: #6ee7b7; border-color: rgba(52, 211, 153, 0.35); }
+  .spk-badge.c2 { background: rgba(251, 191, 36, 0.15); color: #fcd34d; border-color: rgba(251, 191, 36, 0.35); }
+  .spk-badge.c3 { background: rgba(167, 139, 250, 0.15); color: #c4b5fd; border-color: rgba(167, 139, 250, 0.35); }
+  .refine-tag { font-size: 10px; padding: 1px 6px; border-radius: 999px; background: rgba(251,191,36,0.14); color: #fcd34d; }
+  .refine-tag.done { background: rgba(52,211,153,0.12); color: #6ee7b7; }
+  .src { font-size: clamp(17px, 2.0vw, 25px); font-weight: 600; word-break: break-word; }
+  .tgt { font-size: clamp(15px, 1.8vw, 22px); color: #dbeafe; word-break: break-word; }
   .live .src { color: #b6c0cf; font-weight: 500; }
-  .draft { font-style: italic; color: #93c5fd; opacity: 0.85; font-size: clamp(14px, 1.6vw, 20px); }
+  .draft { font-size: clamp(14px, 1.6vw, 20px); }
+  .tgt-committed { color: #f8fafc; font-weight: 500; }
+  .tgt-provisional { font-style: italic; color: #93c5fd; opacity: 0.72; }
   .drawer {
-    width: 310px; background: var(--surface); border-left: 1px solid #242b38;
+    width: 340px; background: var(--surface); border-left: 1px solid #242b38;
     padding: 12px; overflow-y: auto; display: none; flex-direction: column; gap: 10px;
     font-size: 13px;
   }
   .drawer.open { display: flex; }
-  .drawer h3 { margin: 0 0 6px; font-size: 14px; }
-  .card { background: #0f131a; border: 1px solid #252d3c; border-radius: 8px; padding: 8px; }
+  .drawer h3 { margin: 0 0 4px; font-size: 14px; }
+  .card { background: #0f131a; border: 1px solid #252d3c; border-radius: 8px; padding: 9px; }
   .row-form { display: flex; flex-direction: column; gap: 6px; }
-  .row-form input {
+  .row-form input, .row-form select {
     background: #141922; border: 1px solid #2c3444; border-radius: 6px;
     color: #f3f4f6; padding: 5px 8px; font-size: 12px;
   }
   .term-item {
-    display: flex; justify-content: space-between; align-items: center;
-    padding: 4px 0; border-bottom: 1px solid #1f2633; font-size: 12px;
+    display: flex; justify-content: space-between; align-items: center; gap: 6px;
+    padding: 5px 0; border-bottom: 1px solid #1f2633; font-size: 12px;
   }
+  .badge-llm { font-size: 11px; padding: 1px 6px; border-radius: 999px; background: #1e293b; color: #93c5fd; }
+  .reply-box { padding: 7px 8px; border-radius: 6px; background: #141a24; border: 1px solid #243044; margin-bottom: 8px; }
 </style>
 </head>
 <body>
 <div class="layout">
   <div class="topbar">
     <div class="pills" id="pills">
-      <span class="pill" data-c="conn"><span class="dot"></span>连接中</span>
+      <span class="pill"><span class="dot"></span>连接中</span>
     </div>
     <div class="tools">
       <input id="search" placeholder="搜索字幕…" />
       <button class="btn" id="btnPause">暂停滚动</button>
-      <button class="btn" id="btnExport">导出</button>
+      <select id="exportFmt" title="导出格式">
+        <option value="md">导出 .md</option>
+        <option value="srt">导出 .srt</option>
+        <option value="txt">导出 .txt</option>
+      </select>
+      <button class="btn" id="btnExport">下载</button>
       <button class="btn" id="btnGlossary">术语表</button>
       <button class="btn" id="btnCopilot">Copilot</button>
+      <button class="btn" id="btnStudio">会后纪要</button>
     </div>
   </div>
   <div class="main">
@@ -143,8 +172,16 @@ _HTML = r"""<!DOCTYPE html>
     <div class="drawer" id="drawerGlossary">
       <h3>动态术语表（即时生效）</h3>
       <div class="card row-form">
-        <input id="gSrc" placeholder="原词（如 延迟 / QPS）" />
-        <input id="gTgt" placeholder="译词（如 latency）" />
+        <input id="gSrc" placeholder="原词（如 延迟 / KV-Cache）" />
+        <input id="gTgt" placeholder="译词（如 latency / KV缓存）" />
+        <div style="display:flex;gap:6px;">
+          <select id="gLang" style="flex:1;">
+            <option value="any">中英双向</option>
+            <option value="zh">仅中→英</option>
+            <option value="en">仅英→中</option>
+          </select>
+          <input id="gNote" placeholder="备注（可选）" style="flex:1;" />
+        </div>
         <button class="btn" id="gAdd">添加术语</button>
       </div>
       <div id="gList" class="card">加载中…</div>
@@ -157,6 +194,12 @@ _HTML = r"""<!DOCTYPE html>
       </div>
       <div id="cOut" class="card" style="white-space:pre-wrap;line-height:1.5;">点击上方按钮生成摘要或回复建议。</div>
     </div>
+    <div class="drawer" id="drawerStudio">
+      <h3>会后纪要 &amp; 术语飞轮</h3>
+      <button class="btn active" id="sGenerate">✨ 一键生成当前会话纪要与候选术语</button>
+      <div id="sOut" class="card" style="white-space:pre-wrap;line-height:1.5;">点击上方按钮，自动汇总决议、按人头归属的待办与新术语建议。</div>
+      <div id="sTerms" class="card" style="display:none;"></div>
+    </div>
   </div>
 </div>
 <script>
@@ -167,14 +210,28 @@ _HTML = r"""<!DOCTYPE html>
   var btnPause = document.getElementById("btnPause");
   var paused = false;
   var lastState = null;
+  var lastRenderKey = "";
   var connState = "loading";
 
   function esc(s) {
     return String(s == null ? "" : s)
-      .replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;");
+      .replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;").replace(/"/g, "&quot;");
   }
 
-  function renderPills(ready) {
+  function fmtTime(ts) {
+    if (!ts) return "";
+    var d = new Date(Number(ts) * 1000);
+    return d.toTimeString().slice(0, 8);
+  }
+
+  function spkColorClass(spk) {
+    if (!spk) return "";
+    var hash = 0;
+    for (var i = 0; i < spk.length; i++) hash = (hash * 31 + spk.charCodeAt(i)) % 4;
+    return hash === 0 ? "" : "c" + hash;
+  }
+
+  function renderPills(ready, tel) {
     var order = ["asr_online", "asr_2pass", "mt", "llm", "tts", "punct", "aec"];
     var labels = { asr_online: "ASR", asr_2pass: "2pass", mt: "MT", llm: "LLM", tts: "TTS", punct: "标点", aec: "AEC" };
     var html = '<span class="pill ' + connState + '"><span class="dot"></span>' +
@@ -186,38 +243,101 @@ _HTML = r"""<!DOCTYPE html>
       html += '<span class="pill ' + esc(st) + '"><span class="dot"></span>' +
         esc(labels[k] || k) + ":" + esc(st) + "</span>";
     });
+    tel = tel || {};
+    if (tel.mic_rms != null || tel.peer_rms != null) {
+      var mPct = Math.min(100, Math.round((Number(tel.mic_rms || 0) / 0.12) * 100));
+      var pPct = Math.min(100, Math.round((Number(tel.peer_rms || 0) / 0.12) * 100));
+      html += '<span class="vu-wrap">🎤<span class="vu-bar"><span class="vu-fill" style="width:' + mPct + '%"></span></span></span>';
+      html += '<span class="vu-wrap">🔊<span class="vu-bar"><span class="vu-fill" style="width:' + pPct + '%"></span></span></span>';
+    }
+    if (tel.denoise_mode && tel.denoise_mode !== "off") {
+      html += '<span class="pill ' + (tel.denoise_active ? "ready" : "") + '"><span class="dot"></span>GTCRN:' + (tel.denoise_active ? "降噪中" : "待命") + "</span>";
+    }
+    if (tel.speaker_count) {
+      html += '<span class="pill ready"><span class="dot"></span>CAM++:' + esc(tel.speaker_count) + "人</span>";
+    }
     pills.innerHTML = html;
+  }
+
+  function buildBubbleHtml(h) {
+    var ch = h.channel === "peer" ? "peer" : "me";
+    var src = h.src != null ? h.src : (h.zh || "");
+    var tgt = h.tgt != null ? h.tgt : (h.en || "");
+    var spk = ch === "peer" ? (h.speaker || "对方") : "我";
+    var spkRaw = h.speaker_raw || h.speaker || "Peer";
+    var metaHtml = ch === "peer"
+      ? '<span class="spk-badge ' + spkColorClass(spk) + '" data-rename="' + esc(spkRaw) + '" title="点击重命名说话人">' + esc(spk) + "</span>"
+      : '<span>我</span>';
+    if (h.t) metaHtml += '<span>' + esc(fmtTime(h.t)) + '</span>';
+    if (h.provisional === true) {
+      metaHtml += '<span class="refine-tag">⚡ 精修中…</span>';
+    } else if (h.provisional === false && h.utt_id) {
+      metaHtml += '<span class="refine-tag done">✨ 已精修</span>';
+    }
+    return '<div class="bubble ' + ch + '">' +
+      '<div class="meta">' + metaHtml + "</div>" +
+      '<div class="src">' + esc(src) + "</div>" +
+      (tgt ? '<div class="tgt">' + esc(tgt) + "</div>" : "") +
+      "</div>";
+  }
+
+  function bindSpeakerRename() {
+    feed.querySelectorAll(".spk-badge[data-rename]").forEach(function (el) {
+      el.onclick = function () {
+        var oldId = el.getAttribute("data-rename") || "";
+        var curLabel = el.textContent || oldId;
+        var nextName = window.prompt("将说话人 " + oldId + " 重命名为（例如 Alex / 张工）：", curLabel);
+        if (!nextName || !nextName.trim()) return;
+        fetch("/api/speakers/rename", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ id: oldId, name: nextName.trim() })
+        }).catch(function () {});
+      };
+    });
   }
 
   function apply(st) {
     lastState = st || {};
-    renderPills(lastState.ready);
+    renderPills(lastState.ready, lastState.telemetry);
+    // 搜索框非空时冻结实时覆盖，保护搜索结果不被 SSE 冲掉
     var q = (searchEl.value || "").trim().toLowerCase();
+    if (q) return;
+    // 用户正在拖选文本时跳过本次重绘，保护复制体验
+    var sel = window.getSelection ? String(window.getSelection()) : "";
+    if (sel) return;
+
     var hist = Array.isArray(lastState.history) ? lastState.history.slice().reverse() : [];
+    var partials = lastState.partials || {};
+    var key = JSON.stringify([hist, partials]);
+    if (key === lastRenderKey) return;
+    lastRenderKey = key;
+
     var html = "";
     hist.forEach(function (h) {
       if (!h) return;
-      var ch = h.channel === "peer" ? "peer" : "me";
-      var src = h.src != null ? h.src : (h.zh || "");
-      var tgt = h.tgt != null ? h.tgt : (h.en || "");
-      if (q && (src + " " + tgt).toLowerCase().indexOf(q) < 0) return;
-      html += '<div class="bubble ' + ch + '">' +
-        '<div class="meta"><span>' + (ch === "peer" ? "对方" : "我") + "</span></div>" +
-        '<div class="src">' + esc(src) + "</div>" +
-        (tgt ? '<div class="tgt">' + esc(tgt) + "</div>" : "") +
-        "</div>";
+      html += buildBubbleHtml(h);
     });
-    var partials = lastState.partials || {};
     ["peer", "me"].forEach(function (ch) {
       var p = partials[ch];
       if (!p || !p.text) return;
+      var draftHtml = "";
+      if (p.committed_tgt || p.provisional_tgt) {
+        draftHtml = '<div class="draft">' +
+          (p.committed_tgt ? '<span class="tgt-committed">' + esc(p.committed_tgt) + "</span> " : "") +
+          (p.provisional_tgt ? '<span class="tgt-provisional">' + esc(p.provisional_tgt) + "</span>" : "") +
+          "</div>";
+      } else if (p.draft_tgt) {
+        draftHtml = '<div class="draft"><span class="tgt-provisional">' + esc(p.draft_tgt) + "</span></div>";
+      }
       html += '<div class="bubble ' + ch + ' live">' +
         '<div class="meta"><span>' + (ch === "peer" ? "对方 · 正在说" : "我 · 正在说") + "</span></div>" +
         '<div class="src">' + esc(p.text) + "</div>" +
-        (p.draft_tgt ? '<div class="draft">' + esc(p.draft_tgt) + "</div>" : "") +
+        draftHtml +
         "</div>";
     });
     feed.innerHTML = html;
+    bindSpeakerRename();
     if (!paused) feed.scrollTop = feed.scrollHeight;
   }
 
@@ -228,39 +348,62 @@ _HTML = r"""<!DOCTYPE html>
   };
   searchEl.oninput = function () {
     var q = (searchEl.value || "").trim().toLowerCase();
-    if (!q) { if (lastState) apply(lastState); return; }
+    if (!q) { lastRenderKey = ""; if (lastState) apply(lastState); return; }
     fetch("/api/history", { cache: "no-store" }).then(function (r) { return r.json(); }).then(function (d) {
       var rows = (d.entries || []).filter(function (h) {
-        return ((h.src || h.zh || "") + " " + (h.tgt || h.en || "")).toLowerCase().indexOf(q) >= 0;
+        return ((h.src || h.zh || "") + " " + (h.tgt || h.en || "") + " " + (h.speaker || "")).toLowerCase().indexOf(q) >= 0;
       });
-      var html = rows.map(function (h) {
-        var ch = h.channel === "peer" ? "peer" : "me";
-        return '<div class="bubble ' + ch + '"><div class="meta"><span>' +
-          (ch === "peer" ? "对方" : "我") + '</span></div><div class="src">' +
-          esc(h.src || h.zh || "") + '</div><div class="tgt">' + esc(h.tgt || h.en || "") + '</div></div>';
-      }).join("");
-      feed.innerHTML = html || '<div style="color:#8b95a5;">未找到匹配字幕</div>';
+      feed.innerHTML = rows.map(buildBubbleHtml).join("") || '<div style="color:#8b95a5;">未找到匹配字幕</div>';
+      bindSpeakerRename();
     }).catch(function () {});
   };
   document.getElementById("btnExport").onclick = function () {
+    var fmt = document.getElementById("exportFmt").value || "md";
     fetch("/api/history", { cache: "no-store" }).then(function (r) { return r.json(); }).then(function (d) {
       var items = d.entries || [];
-      var lines = items.map(function (h) {
-        var who = h.channel === "peer" ? "[对方]" : "[我]";
-        return who + " " + (h.src || h.zh || "") + "\n  " + (h.tgt || h.en || "");
-      });
-      var blob = new Blob([lines.join("\n\n")], { type: "text/plain;charset=utf-8" });
+      var content = "";
+      var ext = fmt;
+      if (fmt === "md") {
+        content = "# BabelLive 双语会议记录\n\n" + items.map(function (h) {
+          var who = h.channel === "peer" ? (h.speaker || "对方") : "我";
+          return "- **[" + who + "]** `" + fmtTime(h.t) + "` " + (h.src || h.zh || "") + "\n  > " + (h.tgt || h.en || "");
+        }).join("\n\n");
+      } else if (fmt === "srt") {
+        var t0 = items.length ? Number(items[0].t || 0) : 0;
+        function srtTs(sec) {
+          sec = Math.max(0, sec);
+          var hh = String(Math.floor(sec / 3600)).padStart(2, "0");
+          var mm = String(Math.floor((sec % 3600) / 60)).padStart(2, "0");
+          var ss = String(Math.floor(sec % 60)).padStart(2, "0");
+          var ms = String(Math.floor((sec % 1) * 1000)).padStart(3, "0");
+          return hh + ":" + mm + ":" + ss + "," + ms;
+        }
+        content = items.map(function (h, i) {
+          var start = Math.max(0, Number(h.t || t0) - t0);
+          var who = h.channel === "peer" ? (h.speaker || "对方") : "我";
+          return (i + 1) + "\n" + srtTs(start) + " --> " + srtTs(start + 3.0) + "\n[" + who + "] " + (h.src || h.zh || "") + "\n" + (h.tgt || h.en || "");
+        }).join("\n\n");
+      } else {
+        content = items.map(function (h) {
+          var who = h.channel === "peer" ? ("[" + (h.speaker || "对方") + "]") : "[我]";
+          return fmtTime(h.t) + " " + who + " " + (h.src || h.zh || "") + "\n  " + (h.tgt || h.en || "");
+        }).join("\n\n");
+      }
+      var blob = new Blob([content], { type: "text/plain;charset=utf-8" });
+      var url = URL.createObjectURL(blob);
       var a = document.createElement("a");
-      a.href = URL.createObjectURL(blob);
-      a.download = "babellive-transcript.txt";
+      a.href = url;
+      a.download = "babellive-transcript." + ext;
       a.click();
+      setTimeout(function () { URL.revokeObjectURL(url); }, 2000);
     }).catch(function () {});
   };
 
   function toggleDrawer(id, onOpen) {
+    ["drawerGlossary", "drawerCopilot", "drawerStudio"].forEach(function (d) {
+      if (d !== id) document.getElementById(d).classList.remove("open");
+    });
     var el = document.getElementById(id);
-    var other = id === "drawerGlossary" ? "drawerCopilot" : "drawerGlossary";
-    document.getElementById(other).classList.remove("open");
     var open = el.classList.toggle("open");
     if (open && onOpen) onOpen();
   }
@@ -270,7 +413,8 @@ _HTML = r"""<!DOCTYPE html>
       var items = d.entries || [];
       if (!items.length) { list.textContent = "暂无术语。"; return; }
       list.innerHTML = items.map(function (it) {
-        return '<div class="term-item"><span>' + esc(it.src) + " → " + esc(it.tgt) +
+        return '<div class="term-item"><span><b>' + esc(it.src) + "</b> → " + esc(it.tgt) +
+          (it.note ? ' <span style="color:#8b95a5;">(' + esc(it.note) + ")</span>" : "") +
           '</span><button class="btn" data-del="' + esc(it.src) + '">删</button></div>';
       }).join("");
       list.querySelectorAll("button[data-del]").forEach(function (b) {
@@ -283,16 +427,20 @@ _HTML = r"""<!DOCTYPE html>
   }
   document.getElementById("btnGlossary").onclick = function () { toggleDrawer("drawerGlossary", loadGlossary); };
   document.getElementById("btnCopilot").onclick = function () { toggleDrawer("drawerCopilot"); };
+  document.getElementById("btnStudio").onclick = function () { toggleDrawer("drawerStudio"); };
   document.getElementById("gAdd").onclick = function () {
     var src = document.getElementById("gSrc").value.trim();
     var tgt = document.getElementById("gTgt").value.trim();
+    var lang = document.getElementById("gLang").value || "any";
+    var note = document.getElementById("gNote").value.trim();
     if (!src || !tgt) return;
     fetch("/api/glossary", {
       method: "POST", headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ src: src, tgt: tgt })
+      body: JSON.stringify({ src: src, tgt: tgt, lang: lang, note: note })
     }).then(function () {
       document.getElementById("gSrc").value = "";
       document.getElementById("gTgt").value = "";
+      document.getElementById("gNote").value = "";
       loadGlossary();
     });
   };
@@ -301,8 +449,13 @@ _HTML = r"""<!DOCTYPE html>
     out.textContent = "正在总结…";
     fetch("/api/copilot/summary", { method: "POST" }).then(function (r) { return r.json(); })
       .then(function (d) {
+        var tag = d.used_llm ? "🧠 本地 LLM" : "⚡ 离线抽取回退";
         var pts = (d.key_points || []).map(function (x) { return "• " + x; }).join("\n");
-        out.textContent = (d.summary || "暂无内容") + (pts ? "\n\n要点：\n" + pts : "");
+        var oqs = (d.open_questions || []).map(function (x) { return "? " + x; }).join("\n");
+        out.innerHTML = '<div style="margin-bottom:6px;"><span class="badge-llm">' + tag + '</span></div>' +
+          esc(d.summary || "暂无内容") +
+          (pts ? "\n\n<b>核心要点：</b>\n" + esc(pts) : "") +
+          (oqs ? "\n\n<b>待确认问题：</b>\n" + esc(oqs) : "");
       }).catch(function () { out.textContent = "Copilot 不可用"; });
   };
   document.getElementById("cReplies").onclick = function () {
@@ -312,22 +465,74 @@ _HTML = r"""<!DOCTYPE html>
       .then(function (d) {
         var rs = d.replies || [];
         if (!rs.length) { out.textContent = "暂无建议"; return; }
-        out.innerHTML = rs.map(function (r, idx) {
-          return '<div style="margin-bottom:8px;"><b>' + esc(r.style || "reply") + '</b> ' +
-            '<button class="btn" data-speak="' + idx + '" style="padding:1px 6px;font-size:11px;">播报</button><br/>' +
-            esc(r.text || "") + "</div>";
-        }).join("");
+        var tag = d.used_llm ? "🧠 本地 LLM" : "⚡ 离线模板回退";
+        out.innerHTML = '<div style="margin-bottom:8px;"><span class="badge-llm">' + tag + '</span></div>' +
+          rs.map(function (r, idx) {
+            return '<div class="reply-box"><div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:4px;">' +
+              '<b>' + esc(r.style || "reply") + '</b>' +
+              '<span style="display:flex;gap:4px;">' +
+              '<button class="btn" data-copy="' + idx + '" style="padding:1px 6px;font-size:11px;">复制</button>' +
+              '<button class="btn" data-speak="' + idx + '" style="padding:1px 6px;font-size:11px;">播报</button>' +
+              '</span></div>' + esc(r.text || "") + "</div>";
+          }).join("");
+        out.querySelectorAll("button[data-copy]").forEach(function (b) {
+          b.onclick = function () {
+            var item = rs[Number(b.getAttribute("data-copy"))];
+            if (!item || !item.text) return;
+            if (navigator.clipboard) navigator.clipboard.writeText(item.text);
+            b.textContent = "已复制";
+            setTimeout(function () { b.textContent = "复制"; }, 1200);
+          };
+        });
         out.querySelectorAll("button[data-speak]").forEach(function (b) {
           b.onclick = function () {
             var item = rs[Number(b.getAttribute("data-speak"))];
             if (!item || !item.text) return;
+            b.textContent = "播报中…";
             fetch("/api/copilot/speak", {
               method: "POST", headers: { "Content-Type": "application/json" },
               body: JSON.stringify({ text: item.text, lang: "en" })
-            });
+            }).finally(function () { setTimeout(function () { b.textContent = "播报"; }, 800); });
           };
         });
       }).catch(function () { out.textContent = "Copilot 不可用"; });
+  };
+  document.getElementById("sGenerate").onclick = function () {
+    var out = document.getElementById("sOut");
+    var termsBox = document.getElementById("sTerms");
+    out.textContent = "正在汇总会话纪要与候选术语…";
+    termsBox.style.display = "none";
+    fetch("/api/session/summary", { method: "POST" }).then(function (r) { return r.json(); })
+      .then(function (d) {
+        var decs = (d.decisions || []).map(function (x) { return "• " + x; }).join("\n");
+        var acts = (d.actions || []).map(function (x) { return "☐ " + x; }).join("\n");
+        out.textContent = "【会议摘要】\n" + (d.summary || "暂无内容") +
+          (decs ? "\n\n【关键决议】\n" + decs : "") +
+          (acts ? "\n\n【行动项】\n" + acts : "");
+        var cands = d.glossary_suggestions || [];
+        if (cands.length) {
+          termsBox.style.display = "block";
+          termsBox.innerHTML = '<div style="font-weight:600;margin-bottom:6px;">✨ 术语飞轮待审核 (' + cands.length + ')</div>' +
+            cands.map(function (c, i) {
+              return '<label class="term-item"><input type="checkbox" checked data-ti="' + i + '"/>' +
+                '<span style="flex:1;">' + esc(c.src) + ' → ' + esc(c.tgt) + '</span></label>';
+            }).join("") +
+            '<button class="btn active" id="sApplyTerms" style="width:100%;margin-top:8px;">一键采纳入库</button>';
+          document.getElementById("sApplyTerms").onclick = function () {
+            var chosen = [];
+            termsBox.querySelectorAll("input[data-ti]:checked").forEach(function (ck) {
+              var item = cands[Number(ck.getAttribute("data-ti"))];
+              if (item) chosen.push(item);
+            });
+            fetch("/api/glossary/apply-suggestions", {
+              method: "POST", headers: { "Content-Type": "application/json" },
+              body: JSON.stringify({ terms: chosen })
+            }).then(function (r) { return r.json(); }).then(function (res) {
+              termsBox.innerHTML = '<div style="color:#6ee7b7;">✅ 已成功入库 ' + esc(res.added || 0) + ' 条术语，下一句翻译立即生效！</div>';
+            });
+          };
+        }
+      }).catch(function () { out.textContent = "纪要生成失败"; });
   };
 
   function startPoll() {
@@ -342,14 +547,14 @@ _HTML = r"""<!DOCTYPE html>
 
   if (window.EventSource) {
     var es = new EventSource("/events");
-    es.onopen = function () { connState = "ready"; if (lastState) renderPills(lastState.ready); };
+    es.onopen = function () { connState = "ready"; if (lastState) renderPills(lastState.ready, lastState.telemetry); };
     es.onmessage = function (ev) {
       connState = "ready";
       try { apply(JSON.parse(ev.data || "{}")); } catch (e) {}
     };
     es.onerror = function () {
       connState = "error";
-      if (lastState) renderPills(lastState.ready);
+      if (lastState) renderPills(lastState.ready, lastState.telemetry);
     };
   } else {
     startPoll();
@@ -368,6 +573,7 @@ class _Handler(BaseHTTPRequestHandler):
     event_bus: Any = None
     glossary_store: Any = None
     copilot: Any = None
+    memory: Any = None
     speak_cb: Any = None
 
     def log_message(self, fmt: str, *args) -> None:  # noqa: A003
@@ -406,6 +612,8 @@ class _Handler(BaseHTTPRequestHandler):
                     "history": [],
                     "partials": {},
                     "ready": {},
+                    "speakers": {},
+                    "telemetry": {},
                 },
                 ensure_ascii=False,
             )
@@ -471,6 +679,73 @@ class _Handler(BaseHTTPRequestHandler):
                 return
             entry = gs.add(src, tgt, note=note, lang=lang)
             self._send_json({"ok": True, "entry": entry})
+            return
+        if route == "/api/glossary/apply-suggestions":
+            gs = self.glossary_store
+            if gs is None:
+                self._send_json({"error": "glossary unavailable"}, status=503)
+                return
+            body = self._read_json_body()
+            terms = body.get("terms") if isinstance(body.get("terms"), list) else []
+            added = 0
+            for item in terms:
+                if not isinstance(item, dict):
+                    continue
+                src = str(item.get("src") or "").strip()
+                tgt = str(item.get("tgt") or src).strip()
+                note = str(item.get("note") or "flywheel").strip()
+                if src and tgt:
+                    gs.add(src, tgt, note=note)
+                    added += 1
+            self._send_json({"ok": True, "added": added})
+            return
+        if route == "/api/speakers/rename":
+            body = self._read_json_body()
+            old_id = str(body.get("id") or "").strip()
+            new_name = str(body.get("name") or "").strip()
+            if not old_id or not new_name:
+                self._send_json({"error": "id and name required"}, status=400)
+                return
+            sw = self.subtitle_writer
+            if sw is not None and hasattr(sw, "rename_speaker"):
+                sw.rename_speaker(old_id, new_name)
+            mem = self.memory
+            mem_updated = 0
+            if mem is not None and hasattr(mem, "rename_speaker"):
+                mem_updated = mem.rename_speaker(old_id, new_name)
+            self._send_json({"ok": True, "id": old_id, "name": new_name, "memory_updated": mem_updated})
+            return
+        if route == "/api/session/summary":
+            from app.meeting_copilot import extract_candidate_terms
+
+            sw = self.subtitle_writer
+            hist = sw.get_full_history() if (sw is not None and hasattr(sw, "get_full_history")) else []
+            cp = self.copilot
+            gs = self.glossary_store
+            known = {e.get("src", "") for e in (gs.list_entries() if gs is not None else [])}
+            texts = [f"{h.get('src') or h.get('zh') or ''} {h.get('tgt') or h.get('en') or ''}" for h in hist]
+            cands = extract_candidate_terms(texts, known_keys=known, max_items=15)
+            if cp is not None:
+                res = cp.summarize_recent(window_sec=3600.0)
+                self._send_json(
+                    {
+                        "summary": res.get("summary") or "暂无内容",
+                        "decisions": res.get("key_points") or [],
+                        "actions": res.get("open_questions") or [],
+                        "used_llm": bool(res.get("used_llm", False)),
+                        "glossary_suggestions": cands,
+                    }
+                )
+            else:
+                self._send_json(
+                    {
+                        "summary": f"本次会话共记录 {len(hist)} 条双语对话。",
+                        "decisions": [],
+                        "actions": [],
+                        "used_llm": False,
+                        "glossary_suggestions": cands,
+                    }
+                )
             return
         if route == "/api/copilot/summary":
             cp = self.copilot
@@ -573,6 +848,7 @@ def make_server(
     event_bus: Any = None,
     glossary_store: Any = None,
     copilot: Any = None,
+    memory: Any = None,
     speak_cb: Any = None,
 ) -> ThreadingHTTPServer:
     cls = type(
@@ -584,6 +860,7 @@ def make_server(
             "event_bus": event_bus,
             "glossary_store": glossary_store,
             "copilot": copilot,
+            "memory": memory,
             "speak_cb": speak_cb,
         },
     )
@@ -599,6 +876,7 @@ def serve_in_thread(
     event_bus: Any = None,
     glossary_store: Any = None,
     copilot: Any = None,
+    memory: Any = None,
     speak_cb: Any = None,
 ) -> tuple[ThreadingHTTPServer, threading.Thread]:
     httpd = make_server(
@@ -609,6 +887,7 @@ def serve_in_thread(
         event_bus=event_bus,
         glossary_store=glossary_store,
         copilot=copilot,
+        memory=memory,
         speak_cb=speak_cb,
     )
     t = threading.Thread(target=httpd.serve_forever, name="subtitle-http", daemon=True)

@@ -106,6 +106,35 @@ class DialogueMemory:
         lines = [f"[{t.role_label()}] {t.src} -> {t.tgt}" for t in turns]
         return "\n".join(lines)
 
+    def rename_speaker(self, old_id: str, new_name: str) -> int:
+        """把记忆中的说话人标签（如 Peer-1）追溯改名为真实姓名（如 Alex）。"""
+        old = (old_id or "").strip()
+        new = (new_name or "").strip()
+        if not old or not new or old == new:
+            return 0
+        changed = 0
+        with self._lock:
+            updated: list[Turn] = []
+            for t in self._turns:
+                if t.speaker == old or (not t.speaker and old == "Peer" and t.channel == "peer"):
+                    updated.append(
+                        Turn(
+                            channel=t.channel,
+                            src_lang=t.src_lang,
+                            tgt_lang=t.tgt_lang,
+                            src=t.src,
+                            tgt=t.tgt,
+                            ts=t.ts,
+                            speaker=new,
+                        )
+                    )
+                    changed += 1
+                else:
+                    updated.append(t)
+            self._turns.clear()
+            self._turns.extend(updated)
+        return changed
+
     def clear(self) -> None:
         with self._lock:
             self._turns.clear()
