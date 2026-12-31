@@ -44,9 +44,13 @@ ASR_PUNCT_ENABLED = True  # 模型存在才加载
 ASR_PUNCT_THREADS = 2
 # 句尾展示用标点（MT 仍吃裸 ASR，避免「现在是星期。」拧译）
 ASR_PUNCT_DISPLAY = True
-# 麦侧 GTCRN 流式降噪（~16ms 帧延迟）；默认关，实麦噪再开。见 docs/MIC_DENOISE.md
+# 麦侧 GTCRN 流式降噪（~16ms 帧延迟，0.5MB ONNX）；
+# MIC_DENOISE_MODE: off | always | auto（auto=安静环境直通零失真，检测到风扇/键盘底噪自动启用 GTCRN）
 GTCRN_MODEL = MODELS_DIR / "gtcrn_simple.onnx"
 MIC_DENOISE = False
+MIC_DENOISE_MODE = "off"
+MIC_DENOISE_AUTO_ON_RMS = 0.006
+MIC_DENOISE_AUTO_OFF_RMS = 0.0035
 MIC_DENOISE_THREADS = 1
 # 软件回声消除（NLMS）；开启后外放 TTS/对端声音无需强制静音丢字
 MIC_AEC_ENABLED = False

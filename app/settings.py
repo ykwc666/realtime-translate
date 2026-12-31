@@ -43,6 +43,7 @@ class PipelineConfig:
     ENGINE_PREROLL_SEC: float = 0.60
 
     MIC_DENOISE: bool = False
+    MIC_DENOISE_MODE: str = "off"
     MIC_AEC_ENABLED: bool = False
     TTS_MUTE_MIC: bool = False
     FINALIZE_WAIT_TTS: bool = False
@@ -69,9 +70,11 @@ class PipelineConfig:
 
     ENDPOINT_SEMANTIC_ENABLED: bool = False
     ENDPOINT_FAST_SILENCE_SEC: float = 0.25
+    ENDPOINT_SMART_TURN_ONNX: bool = True
     ENDPOINT_COMPLETION_WINDOW_SEC: float = 0.85
     ENDPOINT_COMPLETION_MAX_ROUNDS: int = 1
     STREAM_DRAFT_MT_ENABLED: bool = True
+    STREAM_MT_LOCAL_AGREEMENT_N: int = 2
 
     @classmethod
     def from_config_module(cls, cfg: Any = config) -> "PipelineConfig":
