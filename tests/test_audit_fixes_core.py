@@ -53,7 +53,7 @@ def test_aec_feed_reference_lock_free_resample() -> None:
 def test_pipeline_config_parses_llm_fields_and_fails_fast(tmp_path: Path) -> None:
     cfg = PipelineConfig.from_yaml("local_hymt_hybrid")
     assert cfg.MT_SMART_ROUTE_SIMPLE is True
-    assert cfg.MT_LOCAL_GGUF_PATH.endswith("HY-MT1.5-1.8B-Q4_K_M.gguf")
+    assert cfg.MT_LOCAL_GGUF_PATH.endswith("Hy-MT3-1.8B-Q4_K_M.gguf")
 
     bad_yaml = tmp_path / "bad.yaml"
     bad_yaml.write_text("UNKNOWN_TYPO_KEY: 123\n", encoding="utf-8")

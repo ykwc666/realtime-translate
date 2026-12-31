@@ -933,14 +933,23 @@ class DualTrackEngine:
                         )
                         self._last_final_provisional = True
                     else:
-                        self.translator._record_memory(
-                            channel=ch,
-                            src_lang=src_lang_f,
-                            tgt_lang=tgt_lang_f,
-                            src=clause,
-                            tgt=draft_txt,
-                            speaker=getattr(self, "_current_speaker", ""),
-                        )
+                        try:
+                            self.translator._record_memory(
+                                channel=ch,
+                                src_lang=src_lang_f,
+                                tgt_lang=tgt_lang_f,
+                                src=clause,
+                                tgt=draft_txt,
+                                speaker=getattr(self, "_current_speaker", ""),
+                            )
+                        except TypeError:
+                            self.translator._record_memory(
+                                channel=ch,
+                                src_lang=src_lang_f,
+                                tgt_lang=tgt_lang_f,
+                                src=clause,
+                                tgt=draft_txt,
+                            )
                         self._pending_refine_specs.append(
                             {
                                 "clause": clause,
@@ -985,14 +994,23 @@ class DualTrackEngine:
                                 )
                             )
 
-                    mt = self.translator.translate(
-                        clause,
-                        src_lang=src,
-                        channel=ch,
-                        speaker=getattr(self, "_current_speaker", ""),
-                        on_draft=_on_draft,
-                        on_token=_on_token_llm if (bus is not None and active_eng == "llm") else None,
-                    )
+                    try:
+                        mt = self.translator.translate(
+                            clause,
+                            src_lang=src,
+                            channel=ch,
+                            speaker=getattr(self, "_current_speaker", ""),
+                            on_draft=_on_draft,
+                            on_token=_on_token_llm if (bus is not None and active_eng == "llm") else None,
+                        )
+                    except TypeError:
+                        mt = self.translator.translate(
+                            clause,
+                            src_lang=src,
+                            channel=ch,
+                            on_draft=_on_draft,
+                            on_token=_on_token_llm if (bus is not None and active_eng == "llm") else None,
+                        )
             else:
                 mt = self.translator.translate(clause, src_lang=src)
             self.mt_ms_sum += mt.ms
@@ -1445,9 +1463,10 @@ class DualTrackEngine:
 
         # 对方音轨在线声纹分离（CAM++ ONNX，约 15-25ms）：区分 Peer-1 / Peer-2 / ...
         self._current_speaker = ""
-        if self.speaker_tracker is not None and audio.size > 0:
+        spk_tracker = getattr(self, "speaker_tracker", None)
+        if spk_tracker is not None and audio.size > 0:
             try:
-                spk_m = self.speaker_tracker.identify(audio)
+                spk_m = spk_tracker.identify(audio)
                 if spk_m is not None:
                     self._current_speaker = spk_m.speaker_id
                     self.stats.speaker = spk_m.speaker_id
@@ -1633,25 +1652,43 @@ class DualTrackEngine:
                                 )
                             )
 
-                    refined = self.translator.refine_with_llm(
-                        clause_s,
-                        sl_s,
-                        tl_s,
-                        channel=ch_s,
-                        speaker=spk_id,
-                        on_token=_on_tok,
-                    )
+                    try:
+                        refined = self.translator.refine_with_llm(
+                            clause_s,
+                            sl_s,
+                            tl_s,
+                            channel=ch_s,
+                            speaker=spk_id,
+                            on_token=_on_tok,
+                        )
+                    except TypeError:
+                        refined = self.translator.refine_with_llm(
+                            clause_s,
+                            sl_s,
+                            tl_s,
+                            channel=ch_s,
+                            on_token=_on_tok,
+                        )
                     if refined:
                         parts[idx] = refined
                     elif draft_s:
-                        self.translator._record_memory(
-                            channel=ch_s,
-                            src_lang=sl_s,
-                            tgt_lang=tl_s,
-                            src=clause_s,
-                            tgt=draft_s,
-                            speaker=spk_id,
-                        )
+                        try:
+                            self.translator._record_memory(
+                                channel=ch_s,
+                                src_lang=sl_s,
+                                tgt_lang=tl_s,
+                                src=clause_s,
+                                tgt=draft_s,
+                                speaker=spk_id,
+                            )
+                        except TypeError:
+                            self.translator._record_memory(
+                                channel=ch_s,
+                                src_lang=sl_s,
+                                tgt_lang=tl_s,
+                                src=clause_s,
+                                tgt=draft_s,
+                            )
                 final_tgt = " ".join(p for p in parts if p).strip()
                 bus_snap.publish(
                     FinalRefineEvent(

@@ -448,7 +448,7 @@ class LocalLlamaTranslator:
         n_threads_batch: int | None = None,
         temperature: float = 0.0,
     ) -> None:
-        self.model_path = Path(
+        mp = Path(
             model_path
             if model_path is not None
             else getattr(
@@ -457,7 +457,8 @@ class LocalLlamaTranslator:
                 config.MODELS_DIR / "llm" / "qwen2.5-1.5b-instruct-q4_k_m.gguf",
             )
         )
-        self.server_exe = Path(
+        self.model_path = mp.resolve() if mp.exists() else mp
+        se = Path(
             server_exe
             if server_exe is not None
             else getattr(
@@ -466,6 +467,7 @@ class LocalLlamaTranslator:
                 config.MODELS_DIR / "llm" / "bin" / "llama-server.exe",
             )
         )
+        self.server_exe = se.resolve() if se.exists() else se
         self.n_ctx = int(n_ctx if n_ctx is not None else getattr(config, "MT_LLM_N_CTX", 2048))
         self.n_threads = int(
             n_threads if n_threads is not None else getattr(config, "MT_LLM_THREADS", 6)

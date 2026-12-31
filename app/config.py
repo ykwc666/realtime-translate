@@ -34,6 +34,11 @@ SHERPA_PARAKEET_EN_ENCODER = SHERPA_PARAKEET_EN_DIR / "encoder.int8.onnx"
 SHERPA_PARAKEET_EN_DECODER = SHERPA_PARAKEET_EN_DIR / "decoder.int8.onnx"
 SHERPA_PARAKEET_EN_JOINER = SHERPA_PARAKEET_EN_DIR / "joiner.int8.onnx"
 SHERPA_PARAKEET_EN_TOKENS = SHERPA_PARAKEET_EN_DIR / "tokens.txt"
+# 中文方言/口音可选 2-Pass 模型（FireRedASR2-CTC int8，776MB；默认 sensevoice 因 CPU 快 6.4x 且普通话更稳）
+SHERPA_FIRERED2_DIR = MODELS_DIR / "sherpa-firered-asr2-ctc"
+SHERPA_FIRERED2_MODEL = SHERPA_FIRERED2_DIR / "model.int8.onnx"
+SHERPA_FIRERED2_TOKENS = SHERPA_FIRERED2_DIR / "tokens.txt"
+ASR_ZH_2PASS_BACKEND = "sensevoice"  # sensevoice（默认，P50=368ms）| firered2（方言强口音可选）
 ASR_EN_DEDICATED_ONLINE = True
 ASR_EN_PARAKEET_2PASS = True
 ASR_EXPLICIT_LANG_2PASS = True
@@ -87,8 +92,12 @@ MT_LLM_MODEL = "qwen2.5:1.5b"
 MT_LLM_TIMEOUT_SEC = 2.5
 # 本地进程内 GGUF 推理（auto: 优先环境变量 HTTP -> 其次本地 GGUF -> 回退 HTTP）
 MT_LLM_BACKEND = "auto"
-# 默认本地翻译精修模型：腾讯 HY-MT1.5-1.8B（5路实测 P50=965ms 且翻译最准；亦可通过 preset 切换 Qwen3.5-0.8B）
-MT_LOCAL_GGUF_PATH = MODELS_DIR / "llm" / "HY-MT1.5-1.8B-Q4_K_M.gguf"
+# 默认本地翻译精修模型：腾讯最新一代 Hy-MT3-1.8B（2026.11，102语种；不存在时自动回退 HY-MT1.5-1.8B）
+MT_LOCAL_GGUF_PATH = (
+    MODELS_DIR / "llm" / "Hy-MT3-1.8B-Q4_K_M.gguf"
+    if (MODELS_DIR / "llm" / "Hy-MT3-1.8B-Q4_K_M.gguf").is_file()
+    else MODELS_DIR / "llm" / "HY-MT1.5-1.8B-Q4_K_M.gguf"
+)
 # 专职 Copilot/会后纪要的本地通用小模型（HY-MT 不做 JSON 摘要）
 COPILOT_LOCAL_GGUF_PATH = MODELS_DIR / "llm" / "Qwen3.5-0.8B-Q4_K_M.gguf"
 MT_LOCAL_LLAMA_SERVER = MODELS_DIR / "llm" / "bin" / "llama-server.exe"

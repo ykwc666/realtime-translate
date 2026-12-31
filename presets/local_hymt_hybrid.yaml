@@ -1,8 +1,8 @@
-# 纯本地翻译最强组合预设（Opus-MT 104ms 快层 + 腾讯 HY-MT1.5-1.8B 965ms 精修 + 智能短句路由）
+# 纯本地翻译最强组合预设（Opus-MT ~88ms 快层 + 腾讯 Hy-MT3-1.8B 精修 + Smart Turn v3.2 + GTCRN + LocalAgreement-2）
 PROGRESSIVE_BOOT: true
 MT_ENGINE: hybrid
 MT_LLM_BACKEND: auto
-MT_LOCAL_GGUF_PATH: models/llm/HY-MT1.5-1.8B-Q4_K_M.gguf
+MT_LOCAL_GGUF_PATH: models/llm/Hy-MT3-1.8B-Q4_K_M.gguf
 MT_LLM_THREADS: 4
 MT_LLM_BATCH_THREADS: 6
 MT_CONTEXT_TURNS: 5

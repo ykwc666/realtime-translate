@@ -30,6 +30,7 @@ class PipelineConfig:
     ASR_PUNCT_DISPLAY: bool = True
     ASR_EN_DEDICATED_ONLINE: bool = True
     ASR_EN_PARAKEET_2PASS: bool = True
+    ASR_ZH_2PASS_BACKEND: str = "sensevoice"
     ASR_EXPLICIT_LANG_2PASS: bool = True
 
     VAD_BACKEND: str = "ten"

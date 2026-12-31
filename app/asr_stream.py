@@ -344,8 +344,37 @@ class StreamingAsr:
             print(f"[load] parakeet-tdt-en 加载失败，回退 SenseVoice(en): {exc}", flush=True)
             return None
 
+    def _try_load_firered2_zh_offline(self) -> Any | None:
+        if str(getattr(config, "ASR_ZH_2PASS_BACKEND", "sensevoice") or "sensevoice").lower() != "firered2":
+            return None
+        mdl = getattr(config, "SHERPA_FIRERED2_MODEL", None)
+        tok = getattr(config, "SHERPA_FIRERED2_TOKENS", None)
+        if not (mdl is not None and tok is not None and mdl.exists() and tok.exists()):
+            return None
+        try:
+            import sherpa_onnx
+
+            t0 = time.perf_counter()
+            rec = sherpa_onnx.OfflineRecognizer.from_fire_red_asr_ctc(
+                model=str(mdl),
+                tokens=str(tok),
+                num_threads=int(
+                    getattr(config, "ASR_THREADS_OFFLINE", config.ASR_THREADS)
+                ),
+                provider="cpu",
+                debug=False,
+            )
+            print(
+                f"[load] firered-asr2-ctc 中文/方言 2pass 就绪 {(time.perf_counter() - t0):.1f}s",
+                flush=True,
+            )
+            return rec
+        except Exception as exc:  # noqa: BLE001
+            print(f"[load] firered-asr2-ctc 加载失败，回退 SenseVoice(zh): {exc}", flush=True)
+            return None
+
     def _get_offline_recognizer(self, lang: str | None) -> Any:
-        """双轨专语种 2-Pass：英文优先 NVIDIA Parakeet-TDT-0.6B-v2，中文显式 SenseVoice(zh)。"""
+        """双轨专语种 2-Pass：英文优先 NVIDIA Parakeet-TDT-0.6B-v2，中文默认 SenseVoice(zh)（可选 FireRedASR2-CTC 方言版）。"""
         if (
             lang in ("zh", "en")
             and bool(getattr(config, "ASR_EXPLICIT_LANG_2PASS", True))
@@ -369,6 +398,11 @@ class StreamingAsr:
                     if pk is not None:
                         rec_map[lang] = pk
                         return pk
+                if lang == "zh":
+                    fr = self._try_load_firered2_zh_offline()
+                    if fr is not None:
+                        rec_map[lang] = fr
+                        return fr
                 import sherpa_onnx
 
                 t0 = time.perf_counter()
