@@ -315,3 +315,57 @@ def test_dual_track_engine_preroll_captures_onset_chunks(monkeypatch) -> None:
     eng.reset_utt()
     assert eng._pre_samples == 0
     assert len(eng._pre_buf) == 0
+
+
+def test_asr_dual_track_selects_online_en_and_norm() -> None:
+    from app.asr_stream import StreamingAsr, _norm_online_text
+
+    asr = StreamingAsr.__new__(StreamingAsr)
+    asr.online = object()
+    asr.online_en = object()
+    rec_en, is_zf_en = asr._select_online("en")
+    rec_zh, is_zf_zh = asr._select_online("zh")
+    assert rec_en is asr.online_en and is_zf_en is True
+    assert rec_zh is asr.online and is_zf_zh is False
+    assert _norm_online_text("  I WOULD  LIKE A COFFEE ", True) == "i would like a coffee"
+    assert _norm_online_text("你好", False) == "你好"
+
+
+def test_dual_track_passes_force_src_lang_to_asr() -> None:
+    from unittest.mock import MagicMock
+
+    from app.asr_stream import AsrResult
+    from app.audio_buf import AudioBuffer
+    from app.dual_track import DualTrackEngine, DualTrackStats
+    from app.stable_prefix import StablePrefixTracker
+
+    seen_langs: list[str | None] = []
+    asr = MagicMock(is_true_streaming=True)
+    asr.feed_stream = lambda new_audio, state, *, lang=None: (
+        seen_langs.append(lang),
+        AsrResult("hello there", 1.0, len(new_audio)),
+    )[1]
+
+    eng = DualTrackEngine.__new__(DualTrackEngine)
+    eng.asr = asr
+    eng.force_src_lang = "en"
+    eng._asr_state = MagicMock()
+    eng.stats = DualTrackStats()
+    eng.utt_t0 = time.perf_counter()
+    eng._utt_announced = True
+    eng._last_partial_text = ""
+    eng._unchanged_partials = 0
+    eng._loop_hits = 0
+    eng._asr_loop = False
+    eng._holding_cut = False
+    eng._lock = threading.Lock()
+    eng.tracker = StablePrefixTracker(agree_needed=2, min_commit_chars=2)
+    eng.subtitle_writer = None
+    eng.event_bus = None
+    eng.channel = "peer"
+    eng._draft_mt = None
+    eng.buf = AudioBuffer()
+    eng._announce_utt = MagicMock()
+
+    eng._run_partial(None, np.zeros(1600, dtype=np.float32), seq=1)
+    assert seen_langs == ["en"]

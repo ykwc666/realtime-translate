@@ -33,6 +33,16 @@ class AsrIncState:
     total_model_ms: float = 0.0
     stream: Any = None
     finished: bool = False
+    online_recognizer: Any = None
+    is_zipformer_en: bool = False
+
+
+def _norm_online_text(text: str, is_zipformer_en: bool) -> str:
+    s = (text or "").strip()
+    if not is_zipformer_en or not s:
+        return s
+    # Zipformer-EN 默认输出全大写 BPE 文本，规范为小写以便语义端点与字幕阅读
+    return re.sub(r"\s+", " ", s).strip().lower()
 
 
 def prefer_final_asr(partial: str, final: str) -> str:
@@ -176,7 +186,12 @@ class StreamingAsr:
                 f"可选: {', '.join(sorted(_SUPPORTED))}"
             )
         self.is_true_streaming = self.backend == "sherpa_paraformer_online"
-        self.recognizer = None  # SenseVoice 离线（主路径或 2pass）
+        self.online = None
+        self.online_en = None
+        self.recognizer = None  # SenseVoice 离线（主路径或 2pass，auto 回退）
+        self._recognizers_by_lang: dict[str, Any] = {}
+        self._lang_rec_lock = threading.Lock()
+        self._real_sensevoice_loaded = False
         self._2pass = False
         self._2pass_lock = threading.Lock()
         self._2pass_ready = threading.Event()
@@ -190,6 +205,8 @@ class StreamingAsr:
             )
         if self.is_true_streaming:
             self._init_sherpa_paraformer_online()
+            if bool(getattr(config, "ASR_EN_DEDICATED_ONLINE", True)):
+                self._init_sherpa_zipformer_en_online()
             if bool(getattr(config, "ASR_FINAL_2PASS", False)):
                 if lazy_2pass:
                     self._2pass_ready.clear()
@@ -277,10 +294,100 @@ class StreamingAsr:
             debug=False,
             language="auto",
         )
+        self._real_sensevoice_loaded = True
         print(
             f"[load] sensevoice 2pass 就绪 {(time.perf_counter() - t0):.1f}s",
             flush=True,
         )
+
+    def _get_offline_recognizer(self, lang: str | None) -> Any:
+        """双轨专语种 SenseVoice（显式 language='zh'|'en'），避免 auto 误判吐假名/错语种。"""
+        if (
+            lang in ("zh", "en")
+            and bool(getattr(config, "ASR_EXPLICIT_LANG_2PASS", True))
+            and getattr(self, "_real_sensevoice_loaded", False)
+            and config.SHERPA_SENSEVOICE_MODEL.exists()
+        ):
+            rec_map = getattr(self, "_recognizers_by_lang", None)
+            if rec_map is None:
+                rec_map = {}
+                self._recognizers_by_lang = rec_map
+            cached = rec_map.get(lang)
+            if cached is not None:
+                return cached
+            lock = getattr(self, "_lang_rec_lock", None) or threading.Lock()
+            with lock:
+                cached = rec_map.get(lang)
+                if cached is not None:
+                    return cached
+                import sherpa_onnx
+
+                t0 = time.perf_counter()
+                rec = sherpa_onnx.OfflineRecognizer.from_sense_voice(
+                    model=str(config.SHERPA_SENSEVOICE_MODEL),
+                    tokens=str(config.SHERPA_SENSEVOICE_TOKENS),
+                    num_threads=int(
+                        getattr(config, "ASR_THREADS_OFFLINE", config.ASR_THREADS)
+                    ),
+                    use_itn=True,
+                    debug=False,
+                    language=lang,
+                )
+                rec_map[lang] = rec
+                print(
+                    f"[load] sensevoice 2pass ({lang}) 就绪 {(time.perf_counter() - t0):.1f}s",
+                    flush=True,
+                )
+                return rec
+        return self.recognizer
+
+    def _init_sherpa_zipformer_en_online(self) -> None:
+        enc = getattr(config, "SHERPA_ZIPFORMER_EN_ENCODER", None)
+        dec = getattr(config, "SHERPA_ZIPFORMER_EN_DECODER", None)
+        joi = getattr(config, "SHERPA_ZIPFORMER_EN_JOINER", None)
+        tok = getattr(config, "SHERPA_ZIPFORMER_EN_TOKENS", None)
+        if not (
+            enc is not None
+            and dec is not None
+            and joi is not None
+            and tok is not None
+            and enc.exists()
+            and dec.exists()
+            and joi.exists()
+            and tok.exists()
+        ):
+            return
+        try:
+            import sherpa_onnx
+
+            t0 = time.perf_counter()
+            self.online_en = sherpa_onnx.OnlineRecognizer.from_transducer(
+                tokens=str(tok),
+                encoder=str(enc),
+                decoder=str(dec),
+                joiner=str(joi),
+                num_threads=int(
+                    getattr(config, "ASR_THREADS_ONLINE", config.ASR_THREADS)
+                ),
+                sample_rate=int(config.SAMPLE_RATE),
+                enable_endpoint_detection=False,
+                decoding_method="greedy_search",
+                modeling_unit="bpe",
+                provider="cpu",
+                debug=False,
+            )
+            print(
+                f"[load] zipformer-en 英文流式识别就绪 {(time.perf_counter() - t0):.1f}s",
+                flush=True,
+            )
+        except Exception as exc:  # noqa: BLE001
+            self.online_en = None
+            print(f"[load] zipformer-en 加载失败，回退 Paraformer: {exc}", flush=True)
+
+    def _select_online(self, lang: str | None) -> tuple[Any, bool]:
+        if lang == "en" and getattr(self, "online_en", None) is not None:
+            return self.online_en, True
+        return self.online, False
 
     def _init_sherpa_paraformer_online(self) -> None:
         import sherpa_onnx
@@ -319,7 +426,9 @@ class StreamingAsr:
             return self._transcribe_paraformer_online_oneshot(audio)
         return self._transcribe_sherpa_offline(audio)
 
-    def feed_stream(self, new_audio: np.ndarray, state: AsrIncState) -> AsrResult:
+    def feed_stream(
+        self, new_audio: np.ndarray, state: AsrIncState, *, lang: str | None = None
+    ) -> AsrResult:
         """仅真流式：喂新到样本（不整段缓冲拷贝）。"""
         if not self.is_true_streaming:
             raise RuntimeError("feed_stream 仅用于 sherpa_paraformer_online")
@@ -327,16 +436,21 @@ class StreamingAsr:
         if state.finished:
             return AsrResult(state.text, 0.0, 0)
         if state.stream is None:
-            state.stream = self.online.create_stream()
+            rec, is_en_zf = self._select_online(lang)
+            state.online_recognizer = rec
+            state.is_zipformer_en = is_en_zf
+            state.stream = rec.create_stream()
             state.decoded_samples = 0
+        rec = getattr(state, "online_recognizer", None) or self.online
+        is_en_zf = bool(getattr(state, "is_zipformer_en", False))
         if new_audio.size == 0:
             return AsrResult(state.text, 0.0, 0)
 
         t0 = time.perf_counter()
         state.stream.accept_waveform(config.SAMPLE_RATE, new_audio)
-        while self.online.is_ready(state.stream):
-            self.online.decode_stream(state.stream)
-        text = (self.online.get_result(state.stream) or "").strip()
+        while rec.is_ready(state.stream):
+            rec.decode_stream(state.stream)
+        text = _norm_online_text(rec.get_result(state.stream) or "", is_en_zf)
         ms = (time.perf_counter() - t0) * 1000
         fed = int(new_audio.size)
         state.decoded_samples += fed
@@ -346,7 +460,7 @@ class StreamingAsr:
         return AsrResult(text, ms, fed)
 
     def transcribe_incremental(
-        self, full_audio: np.ndarray, state: AsrIncState
+        self, full_audio: np.ndarray, state: AsrIncState, *, lang: str | None = None
     ) -> AsrResult:
         """
         离线 SenseVoice：重叠窗增量。
@@ -358,7 +472,7 @@ class StreamingAsr:
 
         if self.is_true_streaming:
             new = full_audio[state.decoded_samples :]
-            return self.feed_stream(new, state)
+            return self.feed_stream(new, state, lang=lang)
 
         if not config.ASR_INCREMENTAL or state.decoded_samples <= 0:
             res = self.transcribe(full_audio)
@@ -406,7 +520,7 @@ class StreamingAsr:
         return online, offline
 
     def transcribe_with_2pass_parts(
-        self, audio: np.ndarray
+        self, audio: np.ndarray, *, lang: str | None = None
     ) -> tuple[AsrResult, AsrResult | None, AsrResult]:
         """oneshot 2pass；(online, offline|None, merged)。合并规则同 transcribe_with_2pass。"""
         audio = np.asarray(audio, dtype=np.float32).reshape(-1)
@@ -415,11 +529,11 @@ class StreamingAsr:
             return empty, None, empty
         if self.is_true_streaming:
             if not self._2pass or self.recognizer is None:
-                one = self._transcribe_paraformer_online_oneshot(audio)
+                one = self._transcribe_paraformer_online_oneshot(audio, lang=lang)
                 return one, None, one
             online, offline = self._run_2pass_pair(
-                lambda: self._transcribe_paraformer_online_oneshot(audio),
-                lambda: self._transcribe_sherpa_offline(audio),
+                lambda: self._transcribe_paraformer_online_oneshot(audio, lang=lang),
+                lambda: self._transcribe_sherpa_offline(audio, lang=lang),
             )
             merged_t = prefer_2pass_asr(online.text, offline.text)
             ms = float(online.ms) + float(offline.ms)
@@ -427,12 +541,16 @@ class StreamingAsr:
         one = self.transcribe(audio)
         return one, None, one
 
-    def transcribe_with_2pass(self, audio: np.ndarray) -> AsrResult:
+    def transcribe_with_2pass(
+        self, audio: np.ndarray, *, lang: str | None = None
+    ) -> AsrResult:
         """投机定稿用的独立 oneshot（+ SenseVoice）；不占用 live state。"""
-        _on, _off, merged = self.transcribe_with_2pass_parts(audio)
+        _on, _off, merged = self.transcribe_with_2pass_parts(audio, lang=lang)
         return merged
 
-    def transcribe_offline_only(self, audio: np.ndarray) -> AsrResult:
+    def transcribe_offline_only(
+        self, audio: np.ndarray, *, lang: str | None = None
+    ) -> AsrResult:
         """仅 SenseVoice/离线路径 — 用于 re-arm 投机（无 Paraformer oneshot）。"""
         audio = np.asarray(audio, dtype=np.float32).reshape(-1)
         if audio.size == 0:
@@ -442,16 +560,16 @@ class StreamingAsr:
                 self.wait_2pass_ready(timeout=2.0)
             if self.recognizer is None:
                 return AsrResult("", 0.0, int(audio.size))
-        return self._transcribe_sherpa_offline(audio)
+        return self._transcribe_sherpa_offline(audio, lang=lang)
 
     def finalize_online_only(
-        self, full_audio: np.ndarray, state: AsrIncState
+        self, full_audio: np.ndarray, state: AsrIncState, *, lang: str | None = None
     ) -> AsrResult:
         """仅刷 live 流式状态（无 offline）。配合 offline-hint re-arm。"""
         full_audio = np.asarray(full_audio, dtype=np.float32).reshape(-1)
         if not self.is_true_streaming:
             return self.transcribe(full_audio)
-        return self._finalize_paraformer_online(full_audio, state)
+        return self._finalize_paraformer_online(full_audio, state, lang=lang)
 
     def merge_online_with_offline_hint(
         self,
@@ -472,7 +590,7 @@ class StreamingAsr:
         return AsrResult(merged, ms, int(online.audio_samples))
 
     def finalize_stream_pair(
-        self, full_audio: np.ndarray, state: AsrIncState
+        self, full_audio: np.ndarray, state: AsrIncState, *, lang: str | None = None
     ) -> tuple[AsrResult, AsrResult | None, AsrResult]:
         """与 finalize_stream 相同合并；额外返回 (online, offline|None, merged)。
 
@@ -483,11 +601,11 @@ class StreamingAsr:
             one = self.transcribe(full_audio)
             return one, None, one
         if not self._2pass or self.recognizer is None or full_audio.size == 0:
-            online = self._finalize_paraformer_online(full_audio, state)
+            online = self._finalize_paraformer_online(full_audio, state, lang=lang)
             return online, None, online
         online, offline = self._run_2pass_pair(
-            lambda: self._finalize_paraformer_online(full_audio, state),
-            lambda: self._transcribe_sherpa_offline(full_audio),
+            lambda: self._finalize_paraformer_online(full_audio, state, lang=lang),
+            lambda: self._transcribe_sherpa_offline(full_audio, lang=lang),
         )
         stream_t = (online.text or "").strip()
         off_t = (offline.text or "").strip()
@@ -497,9 +615,9 @@ class StreamingAsr:
         return online, offline, merged
 
     def finalize_stream(
-        self, full_audio: np.ndarray, state: AsrIncState
+        self, full_audio: np.ndarray, state: AsrIncState, *, lang: str | None = None
     ) -> AsrResult:
-        online, offline, merged = self.finalize_stream_pair(full_audio, state)
+        online, offline, merged = self.finalize_stream_pair(full_audio, state, lang=lang)
         stream_t = (online.text or "").strip()
         merged_t = (merged.text or "").strip()
         if offline is not None and merged_t != stream_t:
@@ -522,11 +640,13 @@ class StreamingAsr:
             return False
 
     def _finalize_paraformer_online(
-        self, full_audio: np.ndarray, state: AsrIncState
+        self, full_audio: np.ndarray, state: AsrIncState, *, lang: str | None = None
     ) -> AsrResult:
         if state.stream is None:
-            return self._transcribe_paraformer_online_oneshot(full_audio)
+            return self._transcribe_paraformer_online_oneshot(full_audio, lang=lang)
 
+        rec = getattr(state, "online_recognizer", None) or self.online
+        is_en_zf = bool(getattr(state, "is_zipformer_en", False))
         t0 = time.perf_counter()
         fed = 0
         if full_audio.size > state.decoded_samples:
@@ -534,8 +654,9 @@ class StreamingAsr:
             fed = int(tail.size)
             state.stream.accept_waveform(config.SAMPLE_RATE, tail)
             state.decoded_samples = full_audio.size
-        # pad/input_finished 前设 is_final：刷残余 CIF + 短末块
-        self._mark_paraformer_final(state.stream)
+        # pad/input_finished 前设 is_final（仅 Paraformer 需要）
+        if not is_en_zf:
+            self._mark_paraformer_final(state.stream)
         pad_sec = float(getattr(config, "ONLINE_TAIL_PAD_SEC", 1.0))
         pad_n = int(pad_sec * config.SAMPLE_RATE)
         if pad_n > 0:
@@ -543,9 +664,9 @@ class StreamingAsr:
             state.stream.accept_waveform(config.SAMPLE_RATE, pad)
             fed += pad_n
         state.stream.input_finished()
-        while self.online.is_ready(state.stream):
-            self.online.decode_stream(state.stream)
-        text = (self.online.get_result(state.stream) or "").strip()
+        while rec.is_ready(state.stream):
+            rec.decode_stream(state.stream)
+        text = _norm_online_text(rec.get_result(state.stream) or "", is_en_zf)
         ms = (time.perf_counter() - t0) * 1000
         state.text = text
         state.finished = True
@@ -553,11 +674,15 @@ class StreamingAsr:
         state.total_model_ms += ms
         return AsrResult(text, ms, fed)
 
-    def _transcribe_paraformer_online_oneshot(self, audio: np.ndarray) -> AsrResult:
+    def _transcribe_paraformer_online_oneshot(
+        self, audio: np.ndarray, *, lang: str | None = None
+    ) -> AsrResult:
+        rec, is_en_zf = self._select_online(lang)
         t0 = time.perf_counter()
-        stream = self.online.create_stream()
+        stream = rec.create_stream()
         stream.accept_waveform(config.SAMPLE_RATE, audio)
-        self._mark_paraformer_final(stream)
+        if not is_en_zf:
+            self._mark_paraformer_final(stream)
         pad_sec = float(getattr(config, "ONLINE_TAIL_PAD_SEC", 1.0))
         pad_n = int(max(0.0, pad_sec) * config.SAMPLE_RATE)
         if pad_n > 0:
@@ -565,17 +690,20 @@ class StreamingAsr:
                 config.SAMPLE_RATE, np.zeros(pad_n, dtype=np.float32)
             )
         stream.input_finished()
-        while self.online.is_ready(stream):
-            self.online.decode_stream(stream)
-        text = (self.online.get_result(stream) or "").strip()
+        while rec.is_ready(stream):
+            rec.decode_stream(stream)
+        text = _norm_online_text(rec.get_result(stream) or "", is_en_zf)
         ms = (time.perf_counter() - t0) * 1000
         return AsrResult(text, ms, audio.size)
 
-    def _transcribe_sherpa_offline(self, audio: np.ndarray) -> AsrResult:
+    def _transcribe_sherpa_offline(
+        self, audio: np.ndarray, *, lang: str | None = None
+    ) -> AsrResult:
+        rec = self._get_offline_recognizer(lang)
         t0 = time.perf_counter()
-        stream = self.recognizer.create_stream()
+        stream = rec.create_stream()
         stream.accept_waveform(config.SAMPLE_RATE, audio)
-        self.recognizer.decode_stream(stream)
+        rec.decode_stream(stream)
         text = (stream.result.text or "").strip()
         ms = (time.perf_counter() - t0) * 1000
         return AsrResult(text, ms, audio.size)

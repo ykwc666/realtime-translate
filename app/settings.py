@@ -28,6 +28,8 @@ class PipelineConfig:
     ASR_THREADS_OFFLINE: int = 2
     ASR_PUNCT_ENABLED: bool = True
     ASR_PUNCT_DISPLAY: bool = True
+    ASR_EN_DEDICATED_ONLINE: bool = True
+    ASR_EXPLICIT_LANG_2PASS: bool = True
 
     VAD_BACKEND: str = "ten"
     VAD_TEN_THRESHOLD: float = 0.4

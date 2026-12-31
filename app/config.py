@@ -22,6 +22,14 @@ SHERPA_PF_ONLINE_DIR = MODELS_DIR / "sherpa-paraformer-online"
 SHERPA_PF_ONLINE_ENCODER = SHERPA_PF_ONLINE_DIR / "encoder.int8.onnx"
 SHERPA_PF_ONLINE_DECODER = SHERPA_PF_ONLINE_DIR / "decoder.int8.onnx"
 SHERPA_PF_ONLINE_TOKENS = SHERPA_PF_ONLINE_DIR / "tokens.txt"
+# 英文专用流式识别（Zipformer-EN int8，约 75MB；仅在文件存在且开关开启时加载）
+SHERPA_ZIPFORMER_EN_DIR = MODELS_DIR / "sherpa-zipformer-en-online"
+SHERPA_ZIPFORMER_EN_ENCODER = SHERPA_ZIPFORMER_EN_DIR / "encoder.int8.onnx"
+SHERPA_ZIPFORMER_EN_DECODER = SHERPA_ZIPFORMER_EN_DIR / "decoder.onnx"
+SHERPA_ZIPFORMER_EN_JOINER = SHERPA_ZIPFORMER_EN_DIR / "joiner.int8.onnx"
+SHERPA_ZIPFORMER_EN_TOKENS = SHERPA_ZIPFORMER_EN_DIR / "tokens.txt"
+ASR_EN_DEDICATED_ONLINE = True
+ASR_EXPLICIT_LANG_2PASS = True
 # CT-Transformer zh-en 标点（OfflinePunctuation）。不能替代星期白名单，见 docs/PUNCT_ENDPOINT_PROBE.md
 SHERPA_PUNCT_DIR = MODELS_DIR / "sherpa-punct-ct-zh-en"
 SHERPA_PUNCT_MODEL = SHERPA_PUNCT_DIR / "model.int8.onnx"

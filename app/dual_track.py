@@ -530,7 +530,10 @@ class DualTrackEngine:
         if audio.size < int(0.15 * config.SAMPLE_RATE):
             return None
         try:
-            off = self.asr.transcribe_offline_only(audio)
+            try:
+                off = self.asr.transcribe_offline_only(audio, lang=self.force_src_lang)
+            except TypeError:
+                off = self.asr.transcribe_offline_only(audio)
         except Exception as exc:  # noqa: BLE001
             print(f"[ASR offline rescue error] {exc}")
             return None
@@ -699,18 +702,33 @@ class DualTrackEngine:
             self.spec_counters["restarts"] = (
                 int(self.spec_counters.get("restarts", 0)) + 1
             )
-        self._spec = launch_spec_job(
-            asr=self.asr,
-            snap=snap,
-            token=self._utt_id,
-            is_restart=is_restart,
-            use_offline=use_offline,
-            starts_after=self._spec_starts_utt,
-            sil=sil,
-            need=need,
-            audio_sec=audio_sec,
-            pred_ms=pred_ms,
-        )
+        try:
+            self._spec = launch_spec_job(
+                asr=self.asr,
+                snap=snap,
+                token=self._utt_id,
+                is_restart=is_restart,
+                use_offline=use_offline,
+                starts_after=self._spec_starts_utt,
+                sil=sil,
+                need=need,
+                audio_sec=audio_sec,
+                pred_ms=pred_ms,
+                lang=self.force_src_lang,
+            )
+        except TypeError:
+            self._spec = launch_spec_job(
+                asr=self.asr,
+                snap=snap,
+                token=self._utt_id,
+                is_restart=is_restart,
+                use_offline=use_offline,
+                starts_after=self._spec_starts_utt,
+                sil=sil,
+                need=need,
+                audio_sec=audio_sec,
+                pred_ms=pred_ms,
+            )
 
     @staticmethod
     def _norm_asr_obs_cmp(t: str) -> str:
@@ -1011,13 +1029,21 @@ class DualTrackEngine:
     ) -> None:
         try:
             if self.asr.is_true_streaming:
-                partial = self.asr.feed_stream(
-                    new_audio if new_audio is not None else np.zeros(0, np.float32),
-                    self._asr_state,
-                )
+                na = new_audio if new_audio is not None else np.zeros(0, np.float32)
+                try:
+                    partial = self.asr.feed_stream(
+                        na, self._asr_state, lang=self.force_src_lang
+                    )
+                except TypeError:
+                    partial = self.asr.feed_stream(na, self._asr_state)
             else:
                 assert audio is not None
-                partial = self.asr.transcribe_incremental(audio, self._asr_state)
+                try:
+                    partial = self.asr.transcribe_incremental(
+                        audio, self._asr_state, lang=self.force_src_lang
+                    )
+                except TypeError:
+                    partial = self.asr.transcribe_incremental(audio, self._asr_state)
             self.stats.partial_count += 1
             self.stats.asr_ms.append(partial.ms)
             self.stats.asr_model_samples.append(partial.audio_samples)
@@ -1223,9 +1249,14 @@ class DualTrackEngine:
 
             def _online_job() -> None:
                 try:
-                    online_box["res"] = self.asr.finalize_online_only(
-                        audio, self._asr_state
-                    )
+                    try:
+                        online_box["res"] = self.asr.finalize_online_only(
+                            audio, self._asr_state, lang=self.force_src_lang
+                        )
+                    except TypeError:
+                        online_box["res"] = self.asr.finalize_online_only(
+                            audio, self._asr_state
+                        )
                 except Exception as exc:  # noqa: BLE001
                     print(f"[ASR online-finalize error] {exc}")
 
@@ -1243,7 +1274,10 @@ class DualTrackEngine:
                 obs_off = (spec.offline_text or "").strip() or None
             elif isinstance(online, AsrResult):
                 # Offline miss/timeout — stream 已 flush；只需 offline
-                off = self.asr.transcribe_offline_only(audio)
+                try:
+                    off = self.asr.transcribe_offline_only(audio, lang=self.force_src_lang)
+                except TypeError:
+                    off = self.asr.transcribe_offline_only(audio)
                 final = self.asr.merge_online_with_offline_hint(
                     online, off.text, off.ms
                 )
@@ -1251,16 +1285,26 @@ class DualTrackEngine:
                 obs_on = (online.text or "").strip() or None
                 obs_off = (off.text or "").strip() or None
             else:
-                on_r, off_r, final = self.asr.finalize_stream_pair(
-                    audio, self._asr_state
-                )
+                try:
+                    on_r, off_r, final = self.asr.finalize_stream_pair(
+                        audio, self._asr_state, lang=self.force_src_lang
+                    )
+                except TypeError:
+                    on_r, off_r, final = self.asr.finalize_stream_pair(
+                        audio, self._asr_state
+                    )
                 self.stats.speculate_hit = False
                 obs_on = (on_r.text or "").strip() or None
                 obs_off = (off_r.text or "").strip() if off_r is not None else None
         else:
             spec = self._take_speculate(audio)
             if isinstance(spec, SpecOfflineHint):
-                online = self.asr.finalize_online_only(audio, self._asr_state)
+                try:
+                    online = self.asr.finalize_online_only(
+                        audio, self._asr_state, lang=self.force_src_lang
+                    )
+                except TypeError:
+                    online = self.asr.finalize_online_only(audio, self._asr_state)
                 final = self.asr.merge_online_with_offline_hint(
                     online, spec.offline_text, spec.offline_ms
                 )
@@ -1277,9 +1321,14 @@ class DualTrackEngine:
                 self._obs_spec_online = None
                 self._obs_spec_offline = None
             else:
-                on_r, off_r, final = self.asr.finalize_stream_pair(
-                    audio, self._asr_state
-                )
+                try:
+                    on_r, off_r, final = self.asr.finalize_stream_pair(
+                        audio, self._asr_state, lang=self.force_src_lang
+                    )
+                except TypeError:
+                    on_r, off_r, final = self.asr.finalize_stream_pair(
+                        audio, self._asr_state
+                    )
                 self.stats.speculate_hit = False
                 obs_on = (on_r.text or "").strip() or None
                 obs_off = (off_r.text or "").strip() if off_r is not None else None
@@ -1800,7 +1849,12 @@ class DualTrackEngine:
                     ).strip().lower()
                     if guard == "soft":
                         # 流式 partial 无否决权：整段 offline 复核后再决定是否强切
-                        off = self.asr.transcribe_offline_only(self.buf.asarray())
+                        try:
+                            off = self.asr.transcribe_offline_only(
+                                self.buf.asarray(), lang=self.force_src_lang
+                            )
+                        except TypeError:
+                            off = self.asr.transcribe_offline_only(self.buf.asarray())
                         off_t = (off.text or "").strip()
                         if has_repeated_span(off_t):
                             force_loop = True

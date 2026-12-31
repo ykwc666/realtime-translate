@@ -61,6 +61,7 @@ def launch_spec_job(
     need: float,
     audio_sec: float,
     pred_ms: float,
+    lang: str | None = None,
 ) -> dict[str, Any]:
     job: dict[str, Any] = {
         "token": token,
@@ -76,14 +77,20 @@ def launch_spec_job(
     def run() -> None:
         try:
             if use_offline:
-                res = asr.transcribe_offline_only(snap)
+                try:
+                    res = asr.transcribe_offline_only(snap, lang=lang)
+                except TypeError:
+                    res = asr.transcribe_offline_only(snap)
                 job["res"] = res
                 job["offline_text"] = (res.text or "").strip()
                 job["offline_ms"] = float(res.ms)
             else:
                 parts = getattr(asr, "transcribe_with_2pass_parts", None)
                 if callable(parts):
-                    on, off, merged = parts(snap)
+                    try:
+                        on, off, merged = parts(snap, lang=lang)
+                    except TypeError:
+                        on, off, merged = parts(snap)
                     job["res"] = merged
                     job["online_text"] = (on.text or "").strip()
                     job["offline_text"] = (
@@ -91,7 +98,10 @@ def launch_spec_job(
                     )
                     job["offline_ms"] = float(off.ms) if off is not None else 0.0
                 else:
-                    job["res"] = asr.transcribe_with_2pass(snap)
+                    try:
+                        job["res"] = asr.transcribe_with_2pass(snap, lang=lang)
+                    except TypeError:
+                        job["res"] = asr.transcribe_with_2pass(snap)
         except Exception as exc:  # noqa: BLE001
             print(f"[ASR spec error] {exc}")
         finally:

@@ -568,7 +568,10 @@ def retranscribe_audio(
         piece = audio[a:b]
         t0 = a / float(sr)
         t1 = b / float(sr)
-        res = asr.transcribe_offline_only(piece)
+        try:
+            res = asr.transcribe_offline_only(piece, lang=force_src_lang)
+        except TypeError:
+            res = asr.transcribe_offline_only(piece)
         asr_ms_sum += float(res.ms)
         text = (res.text or "").strip()
         # 近静音块上 SenseVoice 常幻觉出 "." / "。" / 单符号——当空丢弃

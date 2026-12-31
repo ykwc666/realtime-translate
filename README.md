@@ -4,7 +4,9 @@
 
 ## 一、核心架构（纯本地 · 纯 CPU · 零 API 依赖）
 
-- **听（ASR）**：`TEN-VAD` + 流式 `Paraformer Online` + 离线 `SenseVoice 2pass` 投机并行解码（`3+2` 核隔离，双通道共享同一份权重省 ~500MB RAM）
+- **听（双轨专耳专听 ASR）**：`TEN-VAD`（`0.20s` 确认 + `0.60s` 引擎句首预录防吞字）+
+  - **中文轨 `[我]`**：流式 `Paraformer Online` + `SenseVoice 2pass (language="zh")`；
+  - **英文轨 `[对方]`**：专用流式 **`Zipformer-EN int8`**（`73.4MB`，英文实时吐中文乱码 `7/15 → 0/15`）+ `SenseVoice 2pass (language="en")`；
 - **译（大小模型双层协同）**：
   - **快层（104ms）**：`CTranslate2 int8 Opus-MT` 负责简单短句快车道（Smart Router）、说话中途浅灰实时草稿与首屏乐观上屏；
   - **精修层（965ms）**：托管官方 `llama.cpp` b13810 `llama-server.exe`（multi-ISA AVX2 + `--cache-reuse`）运行 **腾讯 `HY-MT1.5-1.8B-Q4_K_M`**（支持原生术语干预 + 5 轮双人上下文翻译，后台异步流式原地替换，不阻塞音频采集）；
@@ -57,6 +59,7 @@ cd /d D:\xuanjian\realtime-translate
 ### 4）模型准备与测试
 
 ```bat
+.venv\Scripts\python.exe scripts\download_sherpa_zipformer_en.py
 .venv\Scripts\python.exe scripts\download_local_llm.py --model hy-mt1.5-1.8b
 .venv\Scripts\python.exe scripts\download_local_llm.py --model qwen3.5-0.8b
 .venv\Scripts\python.exe -m pytest -q
