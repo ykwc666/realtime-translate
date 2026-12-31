@@ -168,3 +168,48 @@ flowchart LR
 
 ### Q8：如果继续往行业第一推进，下一步最值得做什么？
 > ① 英文轨换专用流式 ASR（如 `Zipformer-EN int8`）+ 显式 `language="en"|"zh"` SenseVoice，彻底消除英文轨吐中文/假名幻觉；② 接入音频原生 `smart-turn-v3` ONNX（~8MB）做韵律+语义端点；③ 接入原生 C++ SIMD `WebRTC AEC3` 替代纯 Python NLMS，实现真正外放免提随时插话（Barge-in）；④ Web 端补齐设备热切换控制中心、电平条与会后音画同步回看台。
+
+
+---
+
+## 第六阶段：双轨专精 ASR + 2026 SOTA 五大硬核能力全景升级（`2ea9008` → 最新）
+
+本阶段围绕“**纯 8 核无独显 CPU 做到端侧实时同传天花板**”目标，陆续落地 7 项核心升级，每一项均附带真实数据集/真机对照评测结论（绝不盲目跟风换模型）：
+
+### 1. 解决实麦“吞前两个字”（`2ea9008`）
+- **根因**：TEN-VAD 原开说确认需 `0.55s` 连续语音，且 `DualTrackEngine.buf` 在 VAD 确认后才开始录制，导致起音前 `0.4~0.6s`（约 1~2 个字）丢失。
+- **方案**：`VAD_TEN_MIN_SPEECH_SEC` 降至 `0.20s`（最终输出仍由 `MIN_SPEECH_SEC=0.55s` 拦截短噪声），并在 `DualTrackEngine` 内新增 `ENGINE_PREROLL_SEC = 0.60s` 环形预卷缓冲，开口瞬间无缝拼回首词起音。5/5 条曾丢首字的真实录音 100% 完整找回。
+
+### 2. 双轨彻底专精：英文 `Zipformer-EN` + NVIDIA `Parakeet-TDT-0.6B-v2`（`2b5c63c` / `a33483c`）
+- **流式英文轨**：接入 `Zipformer-EN int8`（73.4MB），英文流式乱吐中文/假名幻觉从 `7/15` 降至 **`0/15`**。
+- **英文 2-Pass 定稿**：在 15 条真实外部英文音频（AMI 会议 + LibriSpeech-other 共 134 词）同场评测：
+  - `SenseVoice(en)`：WER `6.7%`（9/134 错词，P50 `281ms`）
+  - **`Parakeet-TDT-0.6B-v2 (int8)`**：WER **`3.7%`**（5/134 错词，词准确率 **96.3%**，错词率暴降 **-44%**，P50 `595ms`）。
+
+### 3. 同传防闪烁策略：`LocalAgreement-2`（`0902d8a`）
+- **原理**：IWSLT 2025–2026 实时同传标准策略（`app/stream_mt.py` `LocalAgreementPolicy`）。连续 2 次视觉草稿译文的最长公共前缀（LCP）单调锁定永不回退；即使后续解码在开头抖动，也能锚定拼接尾部，并实时输出 **Normalized Erasure / 闪烁削减率** 遥测指标。
+- **契约升级**：`DraftMtEvent` 与 `SubtitleWriter` 拆出 `committed_tgt`（已锁定前缀）+ `provisional_tgt`（未定尾部），供前端差异化渲染。
+
+### 4. 语音原生语义判停：`Pipecat Smart Turn v3.2`（`73cd016`）
+- **原理**：接入 8.68MB INT8 ONNX 模型 `models/smart_turn.onnx`（Whisper-Tiny 编码器 + 分类头，支持中英等 23 种语言），直接从原始波形的语调/重音/韵律判断“这句话说完没”。
+- **工程亮点**：在 `app/semantic_endpoint.py` 手写纯 NumPy Whisper 80-mel 对数梅尔提取器，与官方 `transformers.WhisperFeatureExtractor` 最大误差仅 **`9e-6`**，**零重依赖导入开销**；文本规则高置信时 0ms 直接返回，仅对中性停顿调用 ONNX（2 线程约 `94ms` 且带静音帧结果缓存）。实测完整句判停概率 **`0.98`**、句中截断概率 **`0.11`**。
+
+### 5. 自适应底噪门控 `GTCRN` 神经降噪（`b8e9ae1`）
+- **原理**：`app/denoise.py` 新增 `MIC_DENOISE_MODE: auto`（`models/gtcrn_simple.onnx`，仅 48K 参数 / 523KB，16ms 帧移）。通过滑动窗口 20% 分位 RMS 估计环境底噪并加迟滞门限：
+  - 安静环境/耳机麦（底噪 `<0.006`）：**100% 直通**，零算力、零音质染色；
+  - 检测到风扇/键盘/咖啡馆底噪（`>=0.006`）：自动切入 GTCRN 神经降噪，实测将 `0.025` 持续风扇噪压至 **`0.00045`（-35 dB）**，TEN-VAD 误触发从 `1` 降至 **`0`**，同时保持 6dB 强噪声语音 `4/4` 完整检出。
+
+### 6. 在线多人说话人分离：`3D-Speaker CAM++`（`8e47dfb`）
+- **原理**：`app/speaker_id.py`（`OnlineSpeakerTracker`）接入 `sherpa-onnx` 官方预注元数据版 `3dspeaker_speech_campplus_sv_zh_en_16k-common_advanced.onnx`（28.3MB，192 维中英双语声纹），仅作用于对方环回音轨（`peer`），单核约 **114–135ms/句** 实时在线余弦质心聚类（带温和 EMA 漂移自适应），自动打标 `[Peer-1] / [Peer-2] / ...`。
+- **端到端打通**：说话人标签直通 `SubtitleWriter`、`OverlayViewModel`、`DialogueMemory` 与 `MeetingCopilot`，让会中摘要与会后行动项（Action Items）天然实现**按人头归属**。
+
+### 7. 2026 模型底座同场实测择优：`Hy-MT3-1.8B` 晋级，`FireRedASR2-CTC` 理性留作方言可选（`bdf07f9`）
+- **翻译精修大模型对照（Ryzen 7 4800H, `-t 4 -tb 6`, 8 句中英技术会议）**：
+  - `HY-MT1.5-1.8B-Q4_K_M`：P50 `1528ms`，将 `"CPU thread contention during streaming"` 误译为“流媒体播放时 CPU 线程竞争”，漏译 `"spikes"`、弱化 `"freeze"`。
+  - **`Hy-MT3-1.8B-Q4_K_M`**（腾讯 2026.11 发布，102 语种）：P50 `1711ms`（仅 +183ms 且异步后台精修不阻塞 88ms 初稿），精准译出“流式传输过程中的 CPU 线程争用”“飙升”“冻结 API 架构”，**正式升级为默认精修模型**。
+- **中文 2-Pass ASR 对照（10 条真实中文对话 `mslt_zh_en_000..009`）**：
+  - `SenseVoice(zh)`：**P50 `368ms`**，自带标点，普通话准确度更高（如准确识别“见闻”“对。”“然后。”）；
+  - `FireRedASR2-CTC (int8)`：P50 `2360ms`（**慢 6.4 倍**），普通话出现“建文”“追”等同音/丢字。
+  - **工程决策**：拒绝盲目替换，坚持以实测为准——保留 `SenseVoice(zh)` 作为默认中文 2-Pass，将 `FireRedASR2-CTC` 接入为方言强口音可选后端（`ASR_ZH_2PASS_BACKEND: firered2`）。
+
+> 💡 **面试加分金句**：当被问到“为什么不用最新的端到端全双工同传大模型（如 Hibiki / Qwen3-Omni）？”时，可直接回答：**“调研过端到端全双工同传，但在无独显 8 核 CPU 端侧场景下，采用 `自适应 GTCRN + TEN-VAD + Smart Turn v3.2 + 双轨专精 ASR + LocalAgreement-2 + Opus-MT/Hy-MT3 快慢双级翻译 + CAM++ 声纹分离` 的级联架构，能在 88ms 首字可见、强术语可控性、零幻觉和可解释性之间拿到当前硬件的最优帕累托前沿。”**
