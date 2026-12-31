@@ -51,6 +51,7 @@ class FinalEvent:
     engine: str = "ct2"
     fallback_used: bool = False
     provisional: bool = False
+    speaker: str = ""
 
 
 @dataclass(frozen=True)
@@ -65,6 +66,7 @@ class FinalRefineEvent:
     tgt_lang: str = "en"
     done: bool = True
     ts: float = field(default_factory=time.time)
+    speaker: str = ""
 
 
 @dataclass(frozen=True)

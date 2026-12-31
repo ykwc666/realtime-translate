@@ -44,6 +44,7 @@ class PipelineConfig:
 
     MIC_DENOISE: bool = False
     MIC_DENOISE_MODE: str = "off"
+    PEER_SPEAKER_DIARIZATION: bool = True
     MIC_AEC_ENABLED: bool = False
     TTS_MUTE_MIC: bool = False
     FINALIZE_WAIT_TTS: bool = False

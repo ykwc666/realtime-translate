@@ -207,6 +207,7 @@ class DualTrackStats:
     probe_emit_path: str | None = None
     probe_cut_reason: str | None = None
     probe_trailing_silence_sec: float | None = None
+    speaker: str = ""
 
 
 class DualTrackEngine:
@@ -235,6 +236,12 @@ class DualTrackEngine:
         self.event_bus = None
         self.channel = "peer" if self.label == "loopback" else "me"
         self._draft_mt = None
+        self.speaker_tracker = None
+        if self.channel == "peer" and bool(getattr(config, "PEER_SPEAKER_DIARIZATION", True)):
+            from .speaker_id import OnlineSpeakerTracker
+
+            self.speaker_tracker = OnlineSpeakerTracker()
+        self._current_speaker: str = ""
         self.endpoint = create_endpoint()
         tag = f" {self.label}" if self.label else ""
         print(f"[vad{tag}] backend={vad_backend_label(self.endpoint)}")
@@ -932,6 +939,7 @@ class DualTrackEngine:
                             tgt_lang=tgt_lang_f,
                             src=clause,
                             tgt=draft_txt,
+                            speaker=getattr(self, "_current_speaker", ""),
                         )
                         self._pending_refine_specs.append(
                             {
@@ -981,6 +989,7 @@ class DualTrackEngine:
                         clause,
                         src_lang=src,
                         channel=ch,
+                        speaker=getattr(self, "_current_speaker", ""),
                         on_draft=_on_draft,
                         on_token=_on_token_llm if (bus is not None and active_eng == "llm") else None,
                     )
@@ -1434,6 +1443,21 @@ class DualTrackEngine:
         if len(content) < min_chars and content in short_ok:
             print(f"--- 短回应放行 MT ({full!r}) ---")
 
+        # 对方音轨在线声纹分离（CAM++ ONNX，约 15-25ms）：区分 Peer-1 / Peer-2 / ...
+        self._current_speaker = ""
+        if self.speaker_tracker is not None and audio.size > 0:
+            try:
+                spk_m = self.speaker_tracker.identify(audio)
+                if spk_m is not None:
+                    self._current_speaker = spk_m.speaker_id
+                    self.stats.speaker = spk_m.speaker_id
+                    print(
+                        f"[speaker {spk_m.ms:.0f}ms] {spk_m.speaker_id} "
+                        f"(sim={spk_m.similarity:.2f}{' NEW' if spk_m.is_new else ''})"
+                    )
+            except Exception as exc:  # noqa: BLE001
+                print(f"[speaker error] {exc}")
+
         with self._lock:
             self.tracker.finalize(full, translated_src="")
         self.translated_bits.clear()
@@ -1486,6 +1510,7 @@ class DualTrackEngine:
         )
         tgt_lang_f = "en" if src_lang_f == "zh" else "zh"
         prov = bool(getattr(self, "_last_final_provisional", False))
+        spk_id = str(getattr(self, "_current_speaker", "") or "")
         if sw is not None:
             if hasattr(sw, "final_channel"):
                 try:
@@ -1497,6 +1522,7 @@ class DualTrackEngine:
                         tgt_lang=tgt_lang_f,
                         utt_id=self._utt_id,
                         provisional=prov,
+                        speaker=spk_id,
                     )
                 except TypeError:
                     sw.final_channel(
@@ -1521,6 +1547,7 @@ class DualTrackEngine:
                     tgt_lang=tgt_lang_f,
                     utt_id=self._utt_id,
                     provisional=prov,
+                    speaker=spk_id,
                 )
             )
         pending_specs = list(getattr(self, "_pending_refine_specs", ()) or ())
@@ -1611,6 +1638,7 @@ class DualTrackEngine:
                         sl_s,
                         tl_s,
                         channel=ch_s,
+                        speaker=spk_id,
                         on_token=_on_tok,
                     )
                     if refined:
@@ -1622,6 +1650,7 @@ class DualTrackEngine:
                             tgt_lang=tl_s,
                             src=clause_s,
                             tgt=draft_s,
+                            speaker=spk_id,
                         )
                 final_tgt = " ".join(p for p in parts if p).strip()
                 bus_snap.publish(

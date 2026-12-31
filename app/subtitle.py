@@ -256,6 +256,7 @@ class SubtitleWriter:
         *,
         utt_id: int = 0,
         provisional: bool = False,
+        speaker: str = "",
     ) -> None:
         ch = "peer" if channel == "peer" else "me"
         self._offer(
@@ -269,6 +270,7 @@ class SubtitleWriter:
                 time.time(),
                 int(utt_id or 0),
                 bool(provisional),
+                str(speaker or "").strip(),
             )
         )
 
@@ -496,6 +498,7 @@ class SubtitleWriter:
             )
             utt_id = int(item[7]) if len(item) > 7 else 0
             provisional = bool(item[8]) if len(item) > 8 else False
+            speaker = str(item[9]).strip() if len(item) > 9 else ""
             self._t_seq += 1
             ts = ts + self._t_seq * 1e-6
             zh, en, s_lang, t_lang = _normalize_bilingual(src, tgt, src_lang, tgt_lang)
@@ -513,6 +516,8 @@ class SubtitleWriter:
                 entry["utt_id"] = utt_id
             if provisional:
                 entry["provisional"] = True
+            if speaker:
+                entry["speaker"] = speaker
             self._partials.pop(ch, None)
             self._last = entry
             self._history = [entry, *self._history][:_HISTORY_DISK_MAX]

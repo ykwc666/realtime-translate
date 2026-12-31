@@ -44,6 +44,13 @@ ASR_PUNCT_ENABLED = True  # 模型存在才加载
 ASR_PUNCT_THREADS = 2
 # 句尾展示用标点（MT 仍吃裸 ASR，避免「现在是星期。」拧译）
 ASR_PUNCT_DISPLAY = True
+# 在线多人说话人分离（3D-Speaker CAM++ ONNX，28MB；仅用于对方 loopback 音轨区分 Peer-1/Peer-2）
+SPEAKER_CAMPPLUS_MODEL = MODELS_DIR / "speaker" / "campplus_cn_en_common_200k.onnx"
+PEER_SPEAKER_DIARIZATION = True
+PEER_SPEAKER_SIM_THRESHOLD = 0.52
+PEER_SPEAKER_MAX_SPEAKERS = 8
+PEER_SPEAKER_THREADS = 1
+
 # 麦侧 GTCRN 流式降噪（~16ms 帧延迟，0.5MB ONNX）；
 # MIC_DENOISE_MODE: off | always | auto（auto=安静环境直通零失真，检测到风扇/键盘底噪自动启用 GTCRN）
 GTCRN_MODEL = MODELS_DIR / "gtcrn_simple.onnx"

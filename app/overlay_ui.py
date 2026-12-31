@@ -76,7 +76,8 @@ class OverlayViewModel:
             src = str(last.get("src") if last.get("src") is not None else (last.get("zh") or ""))
             tgt = str(last.get("tgt") if last.get("tgt") is not None else (last.get("en") or ""))
             if ch == "peer" and not peer_p.get("text"):
-                self.peer_text = src
+                spk = str(last.get("speaker") or "").strip()
+                self.peer_text = f"[{spk}] {src}" if spk and src else src
                 self.peer_sub = tgt
             elif ch != "peer" and not me_p.get("text"):
                 self.me_text = src

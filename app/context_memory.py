@@ -15,8 +15,11 @@ class Turn:
     src: str
     tgt: str
     ts: float = field(default_factory=time.time)
+    speaker: str = ""
 
     def role_label(self) -> str:
+        if self.speaker:
+            return self.speaker
         return "Me" if self.channel == "me" else "Peer"
 
 
@@ -41,6 +44,7 @@ class DialogueMemory:
         src: str,
         tgt: str,
         ts: float | None = None,
+        speaker: str = "",
     ) -> None:
         s = (src or "").strip()
         t = (tgt or "").strip()
@@ -54,6 +58,7 @@ class DialogueMemory:
             src=s,
             tgt=t,
             ts=time.time() if ts is None else float(ts),
+            speaker=str(speaker or "").strip(),
         )
         with self._lock:
             self._turns.append(turn)

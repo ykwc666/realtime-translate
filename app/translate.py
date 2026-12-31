@@ -257,6 +257,7 @@ class Translator:
         tgt_lang: str,
         *,
         channel: str = "me",
+        speaker: str = "",
         on_token: Callable[[str], None] | None = None,
     ) -> str | None:
         """后台异步 LLM 精修（不阻塞音频线程）；失败返回 None。"""
@@ -287,6 +288,7 @@ class Translator:
                     tgt_lang=tgt_lang,
                     src=text,
                     tgt=refined,
+                    speaker=speaker,
                 )
                 return refined
         except LlmError as exc:
@@ -301,15 +303,26 @@ class Translator:
         tgt_lang: str,
         src: str,
         tgt: str,
+        speaker: str = "",
     ) -> None:
         if self.memory is not None and tgt:
-            self.memory.add_turn(
-                channel=channel,
-                src_lang=src_lang,
-                tgt_lang=tgt_lang,
-                src=src,
-                tgt=tgt,
-            )
+            try:
+                self.memory.add_turn(
+                    channel=channel,
+                    src_lang=src_lang,
+                    tgt_lang=tgt_lang,
+                    src=src,
+                    tgt=tgt,
+                    speaker=speaker,
+                )
+            except TypeError:
+                self.memory.add_turn(
+                    channel=channel,
+                    src_lang=src_lang,
+                    tgt_lang=tgt_lang,
+                    src=src,
+                    tgt=tgt,
+                )
 
     def translate(
         self,
@@ -317,6 +330,7 @@ class Translator:
         src_lang: str | None = None,
         *,
         channel: str = "me",
+        speaker: str = "",
         on_draft: Callable[[str], None] | None = None,
         on_token: Callable[[str], None] | None = None,
         record_memory: bool = True,
@@ -336,7 +350,9 @@ class Translator:
             translated, raw, from_tm = self._translate_ct2_or_tf(text, src, tgt)
             ms = (time.perf_counter() - t0) * 1000
             if record_memory:
-                self._record_memory(channel=channel, src_lang=src, tgt_lang=tgt, src=text, tgt=translated)
+                self._record_memory(
+                    channel=channel, src_lang=src, tgt_lang=tgt, src=text, tgt=translated, speaker=speaker
+                )
             return TranslateResult(
                 src, tgt, translated, ms, from_tm=from_tm, mt_raw=raw, engine="ct2"
             )
@@ -358,7 +374,7 @@ class Translator:
             ms = (time.perf_counter() - t0) * 1000
             if record_memory:
                 self._record_memory(
-                    channel=channel, src_lang=src, tgt_lang=tgt, src=text, tgt=translated
+                    channel=channel, src_lang=src, tgt_lang=tgt, src=text, tgt=translated, speaker=speaker
                 )
             return TranslateResult(
                 src, tgt, translated, ms, from_tm=from_tm, mt_raw=raw, engine="ct2"
@@ -387,7 +403,9 @@ class Translator:
             final_text = llm_res.text or draft_text or ""
             ms = (time.perf_counter() - t0) * 1000
             if record_memory:
-                self._record_memory(channel=channel, src_lang=src, tgt_lang=tgt, src=text, tgt=final_text)
+                self._record_memory(
+                    channel=channel, src_lang=src, tgt_lang=tgt, src=text, tgt=final_text, speaker=speaker
+                )
             return TranslateResult(
                 src,
                 tgt,
@@ -407,7 +425,9 @@ class Translator:
                 final_text, raw, from_tm = self._translate_ct2_or_tf(text, src, tgt)
             ms = (time.perf_counter() - t0) * 1000
             if record_memory:
-                self._record_memory(channel=channel, src_lang=src, tgt_lang=tgt, src=text, tgt=final_text)
+                self._record_memory(
+                    channel=channel, src_lang=src, tgt_lang=tgt, src=text, tgt=final_text, speaker=speaker
+                )
             return TranslateResult(
                 src,
                 tgt,
