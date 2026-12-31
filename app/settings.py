@@ -29,6 +29,7 @@ class PipelineConfig:
     ASR_PUNCT_ENABLED: bool = True
     ASR_PUNCT_DISPLAY: bool = True
     ASR_EN_DEDICATED_ONLINE: bool = True
+    ASR_EN_PARAKEET_2PASS: bool = True
     ASR_EXPLICIT_LANG_2PASS: bool = True
 
     VAD_BACKEND: str = "ten"

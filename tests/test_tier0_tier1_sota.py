@@ -369,3 +369,22 @@ def test_dual_track_passes_force_src_lang_to_asr() -> None:
 
     eng._run_partial(None, np.zeros(1600, dtype=np.float32), seq=1)
     assert seen_langs == ["en"]
+
+
+def test_asr_prefers_parakeet_tdt_for_en_2pass(monkeypatch) -> None:
+    from app.asr_stream import StreamingAsr
+
+    asr = StreamingAsr.__new__(StreamingAsr)
+    asr.recognizer = object()
+    asr._real_sensevoice_loaded = True
+    asr._recognizers_by_lang = {}
+    asr._lang_rec_lock = threading.Lock()
+    fake_parakeet = object()
+    asr._try_load_parakeet_en_offline = lambda: fake_parakeet
+
+    monkeypatch.setattr(config, "ASR_EXPLICIT_LANG_2PASS", True)
+    got = asr._get_offline_recognizer("en")
+    assert got is fake_parakeet
+    # 缓存命中且无 lang 时回退默认 recognizer
+    assert asr._get_offline_recognizer("en") is fake_parakeet
+    assert asr._get_offline_recognizer(None) is asr.recognizer

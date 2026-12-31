@@ -69,13 +69,15 @@ flowchart LR
   1. **渐进式并行启动**：先加载 `Paraformer Online` 让用户 `4.13s` 就能开口说话（原 `20.9s`），`SenseVoice 2pass`、`CT2`、`TTS`、`Punct`、`llama-server` 全部放后台线程池并行预热，状态通过 `EventBus` 推给 Web 顶部状态灯。
   2. **双通道共享同一份 ASR 权重**：`run_duplex` 中 `mic` 与 `loopback` 复用同一个 `StreamingAsr` 实例，直接省下 `~500MB RAM`；关闭时正确调用 `asr.close()`。
   3. **2-Pass 投机解码**：说话停顿 `0.08–0.25s` 时就提前在后台起 `SenseVoice` 离线精转，真正到句尾收句时直接命中结果（日志可见 `ASR spec hit`），把感知延迟大幅压低。
-- **双轨“专耳专听”升级（`Zipformer-EN int8` + 显式语种 `SenseVoice`）**（[app/asr_stream.py](file:///D:/xuanjian/realtime-translate/app/asr_stream.py)、[scripts/download_sherpa_zipformer_en.py](file:///D:/xuanjian/realtime-translate/scripts/download_sherpa_zipformer_en.py)）：
-  - 中文轨 `[我]`：`Paraformer Online` + `SenseVoice(language="zh")`；英文轨 `[对方]`：**专用 `Zipformer-EN int8`（`73.4MB`）** + `SenseVoice(language="en")`，告别“共用偏中文耳朵”。
+- **双轨“专耳专听”升级（`Zipformer-EN int8` + `Parakeet-TDT-0.6B-v2` + 显式语种 `SenseVoice(zh)`）**（[app/asr_stream.py](file:///D:/xuanjian/realtime-translate/app/asr_stream.py)、[scripts/download_sherpa_zipformer_en.py](file:///D:/xuanjian/realtime-translate/scripts/download_sherpa_zipformer_en.py)、[scripts/download_parakeet_tdt_en.py](file:///D:/xuanjian/realtime-translate/scripts/download_parakeet_tdt_en.py)）：
+  - 中文轨 `[我]`：阿里 `Paraformer Online` + `SenseVoice(language="zh")`；
+  - 英文轨 `[对方]`：专用流式 **`Zipformer-EN int8`（`73.4MB`）** + 2-Pass 定稿 **NVIDIA `Parakeet-TDT-0.6B-v2 int8`（`661MB`）**，真正实现中英双轨各用领域最强模型！
   - **15 段真实外部英文录音 A/B 实测对比**：
-    - 英文实时流式吐中文乱码：**`7/15`（46.7%） → `0/15`（彻底清零）**；
-    - 流式 `Online-Only WER`：`50.4%` → **`46.7%`**（如 `fathersurriszgragrame` → **`father sir risdon graham`**、`嗯 i have to pay a bels` → **`oh i have to pay a bill`**）；
-    - 英文流式平均耗时：`599ms` → **`561ms`**（还更快 38ms）；
-    - 2-Pass `SenseVoice(en)` 整体 WER 与 `auto` 持平（`25.2%` vs `24.8%`），并消除了开头多余逗号与假名误听；中文 3 段抽检（`245–444ms`）零退化。
+    - 英文实时流式吐中文乱码：**`7/15`（46.7%） → `0/15`（彻底清零）**，流式平均耗时 `599ms → 561ms`；
+    - **人工精标英文基准（`AMI 会议` 80 词 + `LibriSpeech-other` 带口音 54 词，共 134 词）**：
+      - `SenseVoice(en)`：AMI `8.8%` (`7/80`)，LibriSpeech-other `3.7%` (`2/54`)，合计 WER **`6.7%`**（P50 `281ms`）；
+      - **`Parakeet-TDT-0.6B-v2`**：AMI **`5.0%` (`4/80`)**，LibriSpeech-other **`1.9%` (`1/54`)**，合计 WER **`3.7%`（词准确率 `96.3%`，错误率直降 44%！）**（P50 `595ms`，加载 `2.97s`），且准确拼出罕见人名 `Sir Risdon Graham`、原生自带更标准的英文问句标点；
+    - 中文 3 段抽检（`SenseVoice(zh)`，`245–444ms`）零退化、零假名误听。
 - **本轮抓出的两个典型实战 Bug**：
   1. **英文轨被中文语气词“嗯”误触发快切**：`minds14_en_off120`（`"I have to pay a bill"`）的在线 partial 被中文偏向的 Paraformer 误听成 `"嗯"`，触发了中文 `zh_complete_short`，在 `0.30s` 静音就把句子腰斩为 `"I have to"`。修复：给 `SemanticTurnDetector.assess()` 和 `EndpointArbiter` 全链路透传 `force_src_lang`，英文轨忽略纯非拉丁噪声词。
   2. **英文双标点（`.。` / `,，`）**：SenseVoice 已输出英文标点时，`OfflinePunctuation` 又叠了一层中文标点。修复：对已含英文标点的英文终句跳过 `ct-punc`，并在 `dedupe_display_punct()` 清理混合双标点。

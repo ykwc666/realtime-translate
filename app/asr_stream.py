@@ -300,8 +300,52 @@ class StreamingAsr:
             flush=True,
         )
 
+    def _try_load_parakeet_en_offline(self) -> Any | None:
+        if not bool(getattr(config, "ASR_EN_PARAKEET_2PASS", True)):
+            return None
+        enc = getattr(config, "SHERPA_PARAKEET_EN_ENCODER", None)
+        dec = getattr(config, "SHERPA_PARAKEET_EN_DECODER", None)
+        joi = getattr(config, "SHERPA_PARAKEET_EN_JOINER", None)
+        tok = getattr(config, "SHERPA_PARAKEET_EN_TOKENS", None)
+        if not (
+            enc is not None
+            and dec is not None
+            and joi is not None
+            and tok is not None
+            and enc.exists()
+            and dec.exists()
+            and joi.exists()
+            and tok.exists()
+        ):
+            return None
+        try:
+            import sherpa_onnx
+
+            t0 = time.perf_counter()
+            rec = sherpa_onnx.OfflineRecognizer.from_transducer(
+                encoder=str(enc),
+                decoder=str(dec),
+                joiner=str(joi),
+                tokens=str(tok),
+                model_type="nemo_transducer",
+                decoding_method="greedy_search",
+                num_threads=int(
+                    getattr(config, "ASR_THREADS_OFFLINE", config.ASR_THREADS)
+                ),
+                provider="cpu",
+                debug=False,
+            )
+            print(
+                f"[load] parakeet-tdt-0.6b-v2 英文 2pass 就绪 {(time.perf_counter() - t0):.1f}s",
+                flush=True,
+            )
+            return rec
+        except Exception as exc:  # noqa: BLE001
+            print(f"[load] parakeet-tdt-en 加载失败，回退 SenseVoice(en): {exc}", flush=True)
+            return None
+
     def _get_offline_recognizer(self, lang: str | None) -> Any:
-        """双轨专语种 SenseVoice（显式 language='zh'|'en'），避免 auto 误判吐假名/错语种。"""
+        """双轨专语种 2-Pass：英文优先 NVIDIA Parakeet-TDT-0.6B-v2，中文显式 SenseVoice(zh)。"""
         if (
             lang in ("zh", "en")
             and bool(getattr(config, "ASR_EXPLICIT_LANG_2PASS", True))
@@ -320,6 +364,11 @@ class StreamingAsr:
                 cached = rec_map.get(lang)
                 if cached is not None:
                     return cached
+                if lang == "en":
+                    pk = self._try_load_parakeet_en_offline()
+                    if pk is not None:
+                        rec_map[lang] = pk
+                        return pk
                 import sherpa_onnx
 
                 t0 = time.perf_counter()
