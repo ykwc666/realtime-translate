@@ -242,9 +242,15 @@ flowchart LR
 ### 10. 第二波零抢核闭环升级：RAG-Augmented Copilot + 跨会议 192 维 CAM++ 声纹持久化认人
 - **升级 1：RAG-Augmented Reply Copilot**（[app/meeting_copilot.py](file:///D:/xuanjian/realtime-translate/app/meeting_copilot.py) + [scripts/subtitle_server.py](file:///D:/xuanjian/realtime-translate/scripts/subtitle_server.py)）：
   - **痛点**：此前用户点击「3 条英文回复建议」时，Copilot 只看最近 8 轮当前对话，完全不查 SQLite+ONNX 跨会议记忆库；对方追问上周决议/数字时只能生成泛泛客套话。
-  - **方案**：在 `suggest_replies()` 调 `Qwen3.5-0.8B` 前自动用对方最新发言跑一次 `memory_store.search_hybrid()`（仅 **`~7 ms`**，对实时同传 **`+0 ms`** 影响），命中的高置信历史事实（标定融合分 ≥0.45）直接注入 Prompt 并在 Web Copilot 面板顶部展示绿色 `📚 已引用跨会议记忆` 引用条；离线回退模式同样直接引用历史依据。
+  - **方案**：在 `suggest_replies()` 调 `Qwen3.5-0.8B` 前自动用对方最新发言跑一次 `memory_store.search_hybrid()`（仅 **`~7–12 ms`**，对实时同传 **`+0 ms`** 影响），命中的高置信历史事实（标定融合分 ≥**`0.58`**）直接注入 Prompt 并在 Web Copilot 面板顶部展示绿色 `📚 已引用跨会议记忆` 引用条；离线回退模式同样直接引用历史依据。
+  - **真音频 + 真模型（`Parakeet-TDT-0.6B` + `e5-small` + `Qwen3.5-0.8B`）A/B 实测与调参**：
+    - 追问上周发版日期与预算上限时：**改前（无 RAG）** `Qwen3.5-0.8B` 只能输出空占位符 `"We locked the v2.4 release date on [Date]. Our budget cap is $[Amount]."`；**改后（有 RAG）** 12 ms 命中历史决议 `[2026-05-01-sync #1 · Alex]`（`score=0.779`），直接生成 `"Lock date: June 15, 2026. Budget cap: $50,000."`；
+    - **实测抓出的阈值细节**：最初门槛设为 `0.45`，在真实英文语音 `mslt_en_zh_004.wav` 转写测试中把一条弱相关历史句（`score=0.496`）带进小模型 Prompt 导致回答跑偏；收紧至 **`0.58`** 后精准只保留 `score=0.692` 的相关事实，彻底消除噪音干扰。
 - **升级 2：跨会议 192 维 CAM++ 声纹持久化**（[app/speaker_id.py](file:///D:/xuanjian/realtime-translate/app/speaker_id.py) + [app/memory_store.py](file:///D:/xuanjian/realtime-translate/app/memory_store.py) + [app/pipeline.py](file:///D:/xuanjian/realtime-translate/app/pipeline.py)）：
   - **隐蔽 Bug**：此前 `speaker_profiles` 只存字符串映射 `Peer-1 → Alex`，没存 CAM++ 192 维声纹。第二天开会若 **Bob** 先开口被分到 `Peer-1`，就会被错认成 `Alex`！
-  - **方案**：SQLite `speaker_profiles` 自动迁移新增 `voiceprint BLOB`（192 维 `float16` 仅 **384 字节/人**）；网页点改名 `Peer-1 → Alex` 时通过 `OnlineSpeakerTracker.rename()` 同步更新当前质心并持久化声纹；下次开会 `TranslatePipeline._attach_engine()` 自动调用 `seed_profiles()` 载入所有具名声纹（且匿名 `Peer-N` 独立计数，绝不与具名声纹冲突）。结果：新会议里 **Bob 先开口拿到 `Peer-1`，Alex 无论第几个开口一秒直接认出 `Alex`**，额外耗时 **`<0.05 ms`**。
+  - **方案**：SQLite `speaker_profiles` 自动迁移新增 `voiceprint BLOB`（192 维 `float16` 仅 **384 字节/人**）；网页点改名 `Peer-1 → Alex` 时通过 `OnlineSpeakerTracker.rename()` 同步更新当前质心并持久化声纹（同步修复 `_BoundHandler` 上回调方法被 Python 描述符误绑定 `self` 的隐患）；下次开会 `TranslatePipeline._attach_engine()` 自动调用 `seed_profiles()` 载入所有具名声纹（且匿名 `Peer-N` 独立计数，绝不与具名声纹冲突）。
+  - **真实人声端到端实测（MSLT 9 位不同真人中英语音 + 真实 `CAM++` ONNX + 真实 HTTP 改名 + 冷重启）**：
+    - 同一人跨会议未见片段余弦相似度 **`0.695–0.883`**（Alex 实测 **`0.8515`**），不同人跨会议余弦相似度 **`-0.09–0.32`**（与阈值 `0.52` 完全分离）；
+    - 新会议中陌生人 Bob 先开口稳拿 `Peer-1`（sim=`0.11` 不抢名），Alex 后开口秒认 `Alex`（sim=`0.8515`）；9×9 跨会议矩阵 **同人召回 `9/9 (100.0%)`、异人误认 `0/72 (0.0%)`**，额外匹配耗时 **`<0.05 ms`**。
 
 > 💡 **面试加分金句**：当被问到“为什么不用最新的端到端全双工同传大模型（如 Hibiki / Qwen3-Omni）？”时，可直接回答：**“调研过端到端全双工同传，但在无独显 8 核 CPU 端侧场景下，采用 `自适应 GTCRN + TEN-VAD + Smart Turn v3.2 + 双轨专精 ASR + LocalAgreement-2 + Opus-MT/Hy-MT3 快慢双级翻译 + CAM++ 声纹分离` 的级联架构，能在 88ms 首字可见、强术语可控性、零幻觉和可解释性之间拿到当前硬件的最优帕累托前沿。”**

@@ -305,7 +305,8 @@ class MeetingCopilot:
         except Exception:  # noqa: BLE001
             return []
         has_dense = bool(getattr(ms, "has_dense_embedder", False))
-        min_sc = 0.45 if has_dense else 0.015
+        # 实测 0.45 会把少量弱相关/无关键词重叠的历史句带入小模型 prompt 导致跑偏，抬高至 0.58 严控信噪比
+        min_sc = 0.58 if has_dense else 0.015
         out: list[dict[str, Any]] = []
         for h in hits:
             if float(getattr(h, "score", 0.0)) < min_sc:
