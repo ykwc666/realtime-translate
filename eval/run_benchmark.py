@@ -128,28 +128,35 @@ def eval_glossary_boundary() -> dict[str, Any]:
 
 
 def eval_proactive_agent() -> dict[str, Any]:
-    """评测 20 轮双语会议场景下的主动触发 Precision/Recall/F1、行动项归属准确率与溯源率。"""
-    # (channel, speaker, src, tgt, gold_triggers_set)
-    scenarios: list[tuple[str, str, str, str, set[str]]] = [
-        ("peer", "Alex", "Can you share the latency numbers?", "你能分享一下延迟数据吗？", {"direct_question"}),
-        ("me", "Me", "好的，我来整理性能报告明天之前发群里。", "Sure, I will prepare the perf report by tomorrow.", {"action_commitment"}),
-        ("peer", "Bob", "Let's go with Parakeet-TDT for English.", "我们英文就拍板用 Parakeet-TDT 了。", {"decision"}),
-        ("peer", "Alex", "As we discussed last week about KV-Cache, did it improve?", "正如我们上周讨论的 KV 缓存，有改善吗？", {"past_reference", "direct_question"}),
-        ("me", "Me", "是的，提升了很大一截。", "Yes, it improved a lot.", set()),
-        ("peer", "Bob", "Sounds good.", "听起来不错。", set()),
-        ("peer", "Alex", "I'll own the frontend overlay fix by Friday.", "我来负责周五前修好前端悬浮窗。", {"action_commitment"}),
-        ("me", "Me", "辛苦了，谢谢。", "Thanks for your hard work.", set()),
-        ("peer", "Bob", "Could we freeze the API schema next Monday?", "我们下周一能冻结 API 架构吗？", {"direct_question", "decision"}),
-        ("me", "Me", "没问题，就这么定了。", "No problem, agreed.", {"decision"}),
-        ("peer", "Alex", "Remember when we tested AGC2 last meeting?", "还记得上次会议我们测 AGC2 吗？", {"past_reference", "direct_question"}),
-        ("me", "Me", "嗯，记着呢。", "Yeah, I remember.", set()),
-        ("peer", "Bob", "I will follow up with the infra team tomorrow.", "我明天会跟基础设施团队跟进。", {"action_commitment"}),
-        ("me", "Me", "我来确认一下测试环境配置。", "I will confirm the staging config.", {"action_commitment"}),
-        ("peer", "Alex", "Great, have a nice evening!", "太好了，祝晚上愉快！", set()),
-        ("me", "Me", "拜拜，明天见。", "Bye, see you tomorrow.", set()),
+    """评测 20 轮双语会议场景下的主动触发 Precision/Recall/F1、委派责任人归属准确率与溯源率。"""
+    # (channel, speaker, src, tgt, gold_triggers_set, gold_owner_if_action)
+    scenarios: list[tuple[str, str, str, str, set[str], str]] = [
+        ("peer", "Alex", "Can you share the latency numbers?", "你能分享一下延迟数据吗？", {"direct_question"}, ""),
+        ("me", "Me", "好的，我来整理性能报告明天之前发群里。", "Sure, I will prepare the perf report by tomorrow.", {"action_commitment"}, "Me"),
+        ("peer", "Bob", "Let's go with Parakeet-TDT for English.", "我们英文就拍板用 Parakeet-TDT 了。", {"decision"}, ""),
+        ("peer", "Alex", "As we discussed last week about KV-Cache, did it improve?", "正如我们上周讨论的 KV 缓存，有改善吗？", {"past_reference", "direct_question"}, ""),
+        ("me", "Me", "是的，提升了很大一截。", "Yes, it improved a lot.", set(), ""),
+        ("peer", "Bob", "Sounds good.", "听起来不错。", set(), ""),
+        ("peer", "Alex", "I'll own the frontend overlay fix by Friday.", "我来负责周五前修好前端悬浮窗。", {"action_commitment"}, "Alex"),
+        ("me", "Me", "辛苦了，谢谢。", "Thanks for your hard work.", set(), ""),
+        ("peer", "Bob", "Could we freeze the API schema next Monday?", "我们下周一能冻结 API 架构吗？", {"direct_question", "decision"}, ""),
+        ("me", "Me", "没问题，就这么定了。", "No problem, agreed.", {"decision"}, ""),
+        ("peer", "Alex", "Remember when we tested AGC2 last meeting?", "还记得上次会议我们测 AGC2 吗？", {"past_reference", "direct_question"}, ""),
+        ("me", "Me", "嗯，记着呢。", "Yeah, I remember.", set(), ""),
+        ("peer", "Bob", "I will follow up with the infra team tomorrow.", "我明天会跟基础设施团队跟进。", {"action_commitment"}, "Bob"),
+        ("me", "Me", "我来确认一下测试环境配置。", "I will confirm the staging config.", {"action_commitment"}, "Me"),
+        # --- 4 条真实跨人头委派任务（旧版只认说话人，归属准确率 0%；新版委派纠偏 100%） ---
+        ("peer", "Alex", "Bob, could you fix the Redis lock race before Friday?", "Bob，你能在周五前修好 Redis 锁竞态吗？", {"direct_question", "action_commitment"}, "Bob"),
+        ("me", "Me", "请 Alex 明天之前核对一下接口文档。", "Please have Alex verify the API spec by tomorrow.", {"action_commitment"}, "Alex"),
+        ("peer", "Bob", "Hey Charlie, please review the dead-letter queue config.", "嘿 Charlie，请评审一下死信队列配置。", {"action_commitment"}, "Charlie"),
+        ("me", "Me", "让小李下周一跟进压测报告。", "Let Xiaoli follow up on the stress report next Monday.", {"action_commitment"}, "小李"),
+        ("peer", "Alex", "Great, have a nice evening!", "太好了，祝晚上愉快！", set(), ""),
+        ("me", "Me", "拜拜，明天见。", "Bye, see you tomorrow.", set(), ""),
     ]
     eval_kinds = {"direct_question", "action_commitment", "decision", "past_reference"}
     tp = fp = fn = 0
+    gold_owners_by_utt: dict[int, str] = {}
+    speaker_by_utt: dict[int, str] = {}
     with tempfile.TemporaryDirectory() as td:
         store = PersistentMemoryStore(Path(td) / "mem.db")
         bus = EventBus()
@@ -157,7 +164,10 @@ def eval_proactive_agent() -> dict[str, Any]:
             session_id="eval-live", event_bus=bus, memory_store=store
         )
         t0 = time.perf_counter()
-        for idx, (ch, spk, src, tgt, gold) in enumerate(scenarios, start=1):
+        for idx, (ch, spk, src, tgt, gold, gold_owner) in enumerate(scenarios, start=1):
+            if gold_owner:
+                gold_owners_by_utt[idx] = gold_owner
+                speaker_by_utt[idx] = spk
             got = {t.kind for t in classify_triggers(src, tgt, channel=ch)} & eval_kinds
             tp += len(got & gold)
             fp += len(got - gold)
@@ -177,20 +187,31 @@ def eval_proactive_agent() -> dict[str, Any]:
         snap = agent.snapshot()
         actions = snap["action_items"]
         grounded = sum(1 for a in actions if int(a.get("evidence_utt_id", 0)) > 0)
-        attributed = sum(1 for a in actions if a.get("owner") in ("Alex", "Bob", "Me"))
+        attributed_exact = sum(
+            1
+            for a in actions
+            if gold_owners_by_utt.get(int(a.get("evidence_utt_id", 0))) == a.get("owner")
+        )
+        baseline_speaker_only = sum(
+            1
+            for uid, gold_own in gold_owners_by_utt.items()
+            if speaker_by_utt.get(uid) == gold_own
+        )
         agent.close()
         store.close()
 
     prec = tp / (tp + fp) if (tp + fp) else 1.0
     rec = tp / (tp + fn) if (tp + fn) else 1.0
     f1 = (2 * prec * rec / (prec + rec)) if (prec + rec) else 0.0
+    n_gold_act = max(1, len(gold_owners_by_utt))
     return {
         "turns": len(scenarios),
         "trigger_precision_pct": round(prec * 100.0, 1),
         "trigger_recall_pct": round(rec * 100.0, 1),
         "trigger_f1_pct": round(f1 * 100.0, 1),
         "actions_extracted": len(actions),
-        "speaker_attribution_pct": round((attributed / len(actions) * 100.0) if actions else 100.0, 1),
+        "baseline_speaker_owner_pct": round(baseline_speaker_only / n_gold_act * 100.0, 1),
+        "speaker_attribution_pct": round(attributed_exact / n_gold_act * 100.0, 1),
         "citation_grounding_pct": round((grounded / len(actions) * 100.0) if actions else 100.0, 1),
         "avg_turn_overhead_ms": round(elapsed_ms / len(scenarios), 2),
     }
@@ -408,7 +429,7 @@ def main() -> int:
 | 评测维度 | 核心指标 | 实测结果 |
 |---|---|---|
 | **主动触发路由** ({ag['turns']} 轮双语会议) | Trigger Precision / Recall / F1 | **`{ag['trigger_precision_pct']}%` / `{ag['trigger_recall_pct']}%` / `{ag['trigger_f1_pct']}%`** |
-| **行动项抽取与溯源** | Speaker Attribution / Citation Grounding | **`{ag['speaker_attribution_pct']}%` / `{ag['citation_grounding_pct']}%`**（单轮开销 `{ag['avg_turn_overhead_ms']} ms`） |
+| **行动项委派归属与溯源** (含跨人头指派) | Owner Attribution (旧基线→新版) / 溯源 | **`{ag['baseline_speaker_owner_pct']}%` → `{ag['speaker_attribution_pct']}%`** / **`{ag['citation_grounding_pct']}%`**（热路径 `{ag['avg_turn_overhead_ms']} ms/轮`） |
 | **术语边界精准匹配** | Precision / Recall / 误命中数 | **`{gl['precision_pct']}%` / `{gl['recall_pct']}%`** (`FP = {gl['false_positives']}`) |
 {rag_table_str}
 """

@@ -299,6 +299,7 @@ def main(argv: list[str] | None = None) -> int:
     else:
         copilot_llm = create_copilot_llm_translator()
     copilot = MeetingCopilot(memory, glossary_store, llm_client=copilot_llm)
+    meeting_agent.llm_client = copilot_llm
     subtitle_writer = None
     subtitle_httpd = None
     pipe = None
@@ -368,10 +369,12 @@ def main(argv: list[str] | None = None) -> int:
             glossary=glossary_store,
             llm_client=shared_llm,
         )
-        # 生产接线：触发 Copilot 时自动暂停后台 Hy-MT3 精修让出 CPU 核心
+        # 生产接线：触发 Copilot 时暂停后台 Hy-MT3 精修让核；Agent Stage-2 空闲时礼让 Hy-MT3
         from app.dual_track import get_refine_scheduler
 
-        copilot.pause_refine_cb = get_refine_scheduler(pipe.translator).set_paused
+        _sched = get_refine_scheduler(pipe.translator)
+        copilot.pause_refine_cb = _sched.set_paused
+        meeting_agent.is_refine_busy_cb = _sched.is_busy
 
         if args.mode == "file":
             if not args.file:

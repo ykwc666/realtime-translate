@@ -232,3 +232,135 @@ def test_sqlite_dense_embedding_migration_async_backfill_and_fallback(tmp_path: 
         assert len(lex_hits) >= 1 and lex_hits[0].utt_id == 1
     finally:
         store.close()
+
+
+def test_agent_stage1_delegation_stage2_llm_refinement_and_ui_drawer(tmp_path: Path) -> None:
+    from app.meeting_agent import extract_delegated_owner
+    from app.refine_scheduler import RefineScheduler
+
+    # 1) Stage-1 0ms 跨人头委派识别
+    assert extract_delegated_owner("Bob, could you fix the Redis lock before Friday?", "", "Alex") == ("Bob", True)
+    assert extract_delegated_owner("请 Alex 明天之前核对接口文档。", "", "Me") == ("Alex", True)
+    assert extract_delegated_owner("让小李下周跟进压测。", "", "Me") == ("小李", True)
+    assert extract_delegated_owner("I'll own the overlay fix by Friday.", "", "Alex") == ("Alex", False)
+
+    # 2) Stage-2 异步本地 LLM GBNF 精修 + 礼让翻译精修调度器 + RAG 答案合成
+    busy_checks = {"n": 0}
+
+    def _is_busy() -> bool:
+        busy_checks["n"] += 1
+        return busy_checks["n"] == 1  # 第 1 次检查返回忙，验证礼让等待
+
+    class _FakeLlm:
+        model_path = "models/llm/Qwen3.5-0.8B-Q4_K_M.gguf"
+
+        def chat_text(self, messages, **kwargs) -> str:  # noqa: ANN001
+            sys_prompt = messages[0]["content"]
+            user_msg = messages[1]["content"]
+            if "past-meeting evidence" in sys_prompt:
+                return json.dumps(
+                    {
+                        "answer": "上次会议决定本季度削减云端算力开支三成。",
+                        "citation": "[2026-12-26 #1 · Alex]",
+                    },
+                    ensure_ascii=False,
+                )
+            if "small talk" in user_msg.lower() or "weather" in user_msg.lower():
+                return json.dumps({"is_action": False, "owner": "", "task": "", "deadline": ""})
+            return json.dumps(
+                {
+                    "is_action": True,
+                    "owner": "Bob",
+                    "task": "修复 Redis 分布式锁并发竞态",
+                    "deadline": "Friday",
+                },
+                ensure_ascii=False,
+            )
+
+    store = PersistentMemoryStore(tmp_path / "s2.db", enable_dense=False)
+    bus = EventBus()
+    sched = RefineScheduler()
+    assert sched.is_busy() is False
+    try:
+        store.add_turn(
+            session_id="2026-12-26",
+            channel="peer",
+            speaker="Alex",
+            src="We decided to trim cloud infrastructure bills by thirty percent.",
+            tgt="我们决定削减三成云算力开支。",
+            utt_id=1,
+        )
+        agent = ProactiveMeetingAgent(
+            session_id="2027-01-02",
+            event_bus=bus,
+            memory_store=store,
+            llm_client=_FakeLlm(),
+            is_refine_busy_cb=_is_busy,
+        )
+        bus.publish(
+            FinalEvent(
+                channel="peer",
+                src="Bob, could you fix the Redis lock race before Friday?",
+                tgt="Bob，周五前能修好 Redis 锁吗？",
+                src_lang="en",
+                tgt_lang="zh",
+                utt_id=10,
+                speaker="Alex",
+            )
+        )
+        bus.publish(
+            FinalEvent(
+                channel="peer",
+                src="As we discussed last week about cloud bills, how much did we cut?",
+                tgt="正如上周讨论的云开支，我们削减了多少？",
+                src_lang="en",
+                tgt_lang="zh",
+                utt_id=11,
+                speaker="Alex",
+            )
+        )
+        agent.flush_stage2(timeout=5.0)
+        snap = agent.snapshot()
+        assert busy_checks["n"] >= 2
+        assert snap["stage2_llm_enabled"] is True
+        assert snap["stage2_refined_count"] >= 2
+        assert snap["action_items"][0]["owner"] == "Bob"
+        assert snap["action_items"][0]["task"] == "修复 Redis 分布式锁并发竞态"
+        assert snap["action_items"][0]["stage"] == "llm_refined"
+        assert any(
+            "削减云端算力开支三成" in str(c.get("synthesized_answer") or "")
+            for c in snap["rag_citations"]
+        )
+
+        # 3) 验证 Web 驾驶舱 Agent 抽屉 HTML + /api/session/summary 修复（返回真实 action_items）
+        httpd, _ = serve_in_thread(
+            host="127.0.0.1",
+            port=0,
+            state_path=tmp_path / "sub.json",
+            memory_store=store,
+            agent=agent,
+        )
+        port = httpd.server_address[1]
+        try:
+            with _LOCAL.open(f"http://127.0.0.1:{port}/", timeout=3.0) as resp:
+                html = resp.read().decode("utf-8")
+            assert 'id="drawerAgent"' in html
+            assert 'id="btnAgent"' in html
+            assert "/api/agent/rag" in html
+
+            req = urllib.request.Request(
+                f"http://127.0.0.1:{port}/api/session/summary",
+                method="POST",
+                data=b"{}",
+                headers={"Content-Type": "application/json"},
+            )
+            with _LOCAL.open(req, timeout=3.0) as resp:
+                summ = json.loads(resp.read().decode("utf-8"))
+            assert any("Bob" in a and "Redis" in a for a in summ["actions"])
+        finally:
+            httpd.shutdown()
+            httpd.server_close()
+            agent.close()
+    finally:
+        sched.close()
+        store.close()

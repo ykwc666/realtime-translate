@@ -164,6 +164,7 @@ _HTML = r"""<!DOCTYPE html>
       <button class="btn" id="btnExport">下载</button>
       <button class="btn" id="btnGlossary">术语表</button>
       <button class="btn" id="btnCopilot">Copilot</button>
+      <button class="btn" id="btnAgent">🤖 Agent <span id="agentBadge" style="display:none;margin-left:3px;padding:0 5px;border-radius:999px;background:#1e3a5f;color:#93c5fd;font-size:11px;">0</span></button>
       <button class="btn" id="btnStudio">会后纪要</button>
     </div>
   </div>
@@ -193,6 +194,36 @@ _HTML = r"""<!DOCTYPE html>
         <button class="btn" id="cReplies" style="flex:1;">3 条回复建议</button>
       </div>
       <div id="cOut" class="card" style="white-space:pre-wrap;line-height:1.5;">点击上方按钮生成摘要或回复建议。</div>
+    </div>
+    <div class="drawer" id="drawerAgent">
+      <div style="display:flex;justify-content:space-between;align-items:center;">
+        <h3>🤖 主动式会议 Agent</h3>
+        <button class="btn" id="aRefresh" style="padding:2px 7px;font-size:11px;">刷新</button>
+      </div>
+      <div class="card row-form">
+        <div style="font-size:12px;font-weight:600;">🔍 跨会议语义检索 (SQLite + ONNX)</div>
+        <div style="display:flex;gap:6px;">
+          <input id="aRagQuery" placeholder="搜历史会议（支持同义/跨语言）" style="flex:1;" />
+          <button class="btn active" id="aRagBtn">检索</button>
+        </div>
+        <div id="aRagManual" style="font-size:12px;color:#cbd5e1;"></div>
+      </div>
+      <div class="card">
+        <div style="font-size:12px;font-weight:600;margin-bottom:6px;">✅ 按人头行动项</div>
+        <div id="aActions" style="font-size:12px;color:#9ca3af;">暂无行动项</div>
+      </div>
+      <div class="card">
+        <div style="font-size:12px;font-weight:600;margin-bottom:6px;">📚 主动召回历史引用</div>
+        <div id="aCitations" style="font-size:12px;color:#9ca3af;">对话提及“上周/上次”时自动召回</div>
+      </div>
+      <div class="card">
+        <div style="font-size:12px;font-weight:600;margin-bottom:6px;">✨ HITL 术语挖词审核</div>
+        <div id="aTerms" style="font-size:12px;color:#9ca3af;">暂无待审核术语</div>
+      </div>
+      <div class="card">
+        <div style="font-size:12px;font-weight:600;margin-bottom:6px;">📌 实时决议 &amp; 待答问题</div>
+        <div id="aDecisions" style="font-size:12px;color:#9ca3af;">暂无记录</div>
+      </div>
     </div>
     <div class="drawer" id="drawerStudio">
       <h3>会后纪要 &amp; 术语飞轮</h3>
@@ -400,12 +431,139 @@ _HTML = r"""<!DOCTYPE html>
   };
 
   function toggleDrawer(id, onOpen) {
-    ["drawerGlossary", "drawerCopilot", "drawerStudio"].forEach(function (d) {
+    ["drawerGlossary", "drawerCopilot", "drawerAgent", "drawerStudio"].forEach(function (d) {
       if (d !== id) document.getElementById(d).classList.remove("open");
     });
     var el = document.getElementById(id);
     var open = el.classList.toggle("open");
     if (open && onOpen) onOpen();
+  }
+  function renderAgentState(st) {
+    st = st || {};
+    var acts = st.action_items || [];
+    var cits = st.rag_citations || [];
+    var terms = st.pending_terms || [];
+    var decs = st.decisions || [];
+    var oqs = st.open_questions || [];
+    var badge = document.getElementById("agentBadge");
+    var openCnt = acts.filter(function (a) { return a.status !== "done"; }).length + terms.length;
+    if (badge) {
+      badge.textContent = String(openCnt);
+      badge.style.display = openCnt > 0 ? "inline-block" : "none";
+    }
+    var aBox = document.getElementById("aActions");
+    if (aBox) {
+      if (!acts.length) {
+        aBox.innerHTML = '<span style="color:#8b95a5;">暂无行动项</span>';
+      } else {
+        aBox.innerHTML = acts.map(function (a) {
+          var done = a.status === "done";
+          var stTag = a.stage === "llm_refined" ? '<span class="refine-tag done">🧠精修</span>' : '<span class="refine-tag">⚡快卡</span>';
+          return '<div class="term-item" style="align-items:flex-start;">' +
+            '<input type="checkbox" data-aid="' + esc(a.id) + '"' + (done ? " checked" : "") + ' style="margin-top:3px;"/>' +
+            '<div style="flex:1;' + (done ? "text-decoration:line-through;opacity:0.55;" : "") + '">' +
+            '<div><span class="spk-badge">' + esc(a.owner || "Peer") + '</span> ' + stTag +
+            (a.deadline ? ' <span style="color:#fcd34d;">⏰' + esc(a.deadline) + '</span>' : '') + '</div>' +
+            '<div style="margin-top:3px;color:#e5e7eb;">' + esc(a.task || "") + '</div>' +
+            (a.evidence_utt_id ? '<div style="font-size:11px;color:#8b95a5;">溯源 #' + esc(a.evidence_utt_id) + '</div>' : '') +
+            '</div></div>';
+        }).join("");
+        aBox.querySelectorAll("input[data-aid]").forEach(function (ck) {
+          ck.onchange = function () {
+            var aid = Number(ck.getAttribute("data-aid"));
+            var nextSt = ck.checked ? "done" : "open";
+            fetch("/api/agent/actions/toggle", {
+              method: "POST", headers: { "Content-Type": "application/json" },
+              body: JSON.stringify({ id: aid, status: nextSt })
+            }).then(loadAgentState);
+          };
+        });
+      }
+    }
+    var cBox = document.getElementById("aCitations");
+    if (cBox) {
+      if (!cits.length) {
+        cBox.innerHTML = '<span style="color:#8b95a5;">对话提及“上周/上次”时自动召回</span>';
+      } else {
+        cBox.innerHTML = cits.slice(0, 6).map(function (c) {
+          return '<div class="reply-box" style="font-size:12px;">' +
+            '<div style="color:#93c5fd;font-weight:600;margin-bottom:3px;">' + esc(c.citation || "") + '</div>' +
+            (c.synthesized_answer ? '<div style="color:#6ee7b7;margin-bottom:4px;">🧠 ' + esc(c.synthesized_answer) + '</div>' : '') +
+            '<div style="color:#e5e7eb;">' + esc(c.src || "") + '</div>' +
+            (c.tgt ? '<div style="color:#9ca3af;">' + esc(c.tgt) + '</div>' : '') +
+            '</div>';
+        }).join("");
+      }
+    }
+    var tBox = document.getElementById("aTerms");
+    if (tBox) {
+      if (!terms.length) {
+        tBox.innerHTML = '<span style="color:#8b95a5;">暂无待审核术语</span>';
+      } else {
+        tBox.innerHTML = terms.map(function (t, i) {
+          return '<div class="term-item" style="flex-direction:column;align-items:stretch;gap:4px;">' +
+            '<div style="display:flex;justify-content:space-between;"><b>' + esc(t.src) + '</b><span style="color:#8b95a5;">conf ' + esc(t.confidence || "") + '</span></div>' +
+            '<div style="display:flex;gap:4px;">' +
+            '<input data-ttgt="' + i + '" value="' + esc(t.tgt || t.src) + '" style="flex:1;background:#141922;border:1px solid #2c3444;border-radius:4px;color:#f3f4f6;padding:2px 6px;font-size:12px;"/>' +
+            '<button class="btn active" data-tapp="' + i + '" style="padding:2px 6px;font-size:11px;">采纳</button>' +
+            '<button class="btn" data-tdis="' + esc(t.src) + '" style="padding:2px 6px;font-size:11px;">忽略</button>' +
+            '</div></div>';
+        }).join("");
+        tBox.querySelectorAll("button[data-tapp]").forEach(function (b) {
+          b.onclick = function () {
+            var idx = Number(b.getAttribute("data-tapp"));
+            var term = terms[idx];
+            var inp = tBox.querySelector('input[data-ttgt="' + idx + '"]');
+            fetch("/api/agent/terms/approve", {
+              method: "POST", headers: { "Content-Type": "application/json" },
+              body: JSON.stringify({ src: term.src, tgt: inp ? inp.value.trim() : term.tgt })
+            }).then(loadAgentState);
+          };
+        });
+        tBox.querySelectorAll("button[data-tdis]").forEach(function (b) {
+          b.onclick = function () {
+            fetch("/api/agent/terms/dismiss", {
+              method: "POST", headers: { "Content-Type": "application/json" },
+              body: JSON.stringify({ src: b.getAttribute("data-tdis") })
+            }).then(loadAgentState);
+          };
+        });
+      }
+    }
+    var dBox = document.getElementById("aDecisions");
+    if (dBox) {
+      var rows = [];
+      decs.slice(0, 5).forEach(function (x) { rows.push("<div>📌 [" + esc(x.owner || "") + "] " + esc(x.summary || "") + "</div>"); });
+      oqs.slice(0, 5).forEach(function (x) { rows.push('<div style="color:#fcd34d;">❓ [' + esc(x.asked_by || "") + "] " + esc(x.question || "") + "</div>"); });
+      dBox.innerHTML = rows.length ? rows.join("") : '<span style="color:#8b95a5;">暂无记录</span>';
+    }
+  }
+  function loadAgentState() {
+    fetch("/api/agent/state", { cache: "no-store" })
+      .then(function (r) { return r.json(); })
+      .then(renderAgentState)
+      .catch(function () {});
+  }
+  function runManualRag() {
+    var qEl = document.getElementById("aRagQuery");
+    var out = document.getElementById("aRagManual");
+    var q = qEl ? qEl.value.trim() : "";
+    if (!q || !out) return;
+    out.textContent = "检索中…";
+    fetch("/api/agent/rag", {
+      method: "POST", headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ query: q, top_k: 4 })
+    }).then(function (r) { return r.json(); }).then(function (d) {
+      var hits = d.hits || [];
+      if (!hits.length) { out.textContent = "未命中历史会议记录。"; return; }
+      out.innerHTML = hits.map(function (h) {
+        return '<div class="reply-box" style="margin-top:6px;">' +
+          '<div style="color:#93c5fd;font-weight:600;">' + esc(h.citation) + ' <span style="color:#8b95a5;font-weight:400;">(' + esc(h.score) + ')</span></div>' +
+          '<div>' + esc(h.src) + '</div>' +
+          (h.tgt ? '<div style="color:#9ca3af;">' + esc(h.tgt) + '</div>' : '') +
+          '</div>';
+      }).join("");
+    }).catch(function () { out.textContent = "检索失败"; });
   }
   function loadGlossary() {
     fetch("/api/glossary").then(function (r) { return r.json(); }).then(function (d) {
@@ -427,7 +585,15 @@ _HTML = r"""<!DOCTYPE html>
   }
   document.getElementById("btnGlossary").onclick = function () { toggleDrawer("drawerGlossary", loadGlossary); };
   document.getElementById("btnCopilot").onclick = function () { toggleDrawer("drawerCopilot"); };
+  document.getElementById("btnAgent").onclick = function () { toggleDrawer("drawerAgent", loadAgentState); };
   document.getElementById("btnStudio").onclick = function () { toggleDrawer("drawerStudio"); };
+  document.getElementById("aRefresh").onclick = loadAgentState;
+  document.getElementById("aRagBtn").onclick = runManualRag;
+  document.getElementById("aRagQuery").addEventListener("keydown", function (e) { if (e.key === "Enter") runManualRag(); });
+  setInterval(function () {
+    var d = document.getElementById("drawerAgent");
+    if (d && d.classList.contains("open")) loadAgentState();
+  }, 2500);
   document.getElementById("gAdd").onclick = function () {
     var src = document.getElementById("gSrc").value.trim();
     var tgt = document.getElementById("gTgt").value.trim();
@@ -800,16 +966,35 @@ class _Handler(BaseHTTPRequestHandler):
             hist = sw.get_full_history() if (sw is not None and hasattr(sw, "get_full_history")) else []
             cp = self.copilot
             gs = self.glossary_store
+            ag = self.agent
             known = {e.get("src", "") for e in (gs.list_entries() if gs is not None else [])}
             texts = [f"{h.get('src') or h.get('zh') or ''} {h.get('tgt') or h.get('en') or ''}" for h in hist]
             cands = extract_candidate_terms(texts, known_keys=known, max_items=15)
+
+            # 优先合入主动式 Agent 沉淀的真实按人头行动项与决议，修复原先将 open_questions 误放进 actions 的错位
+            ag_snap = ag.snapshot() if ag is not None else {}
+            ag_decisions = [
+                f"[{d.get('owner') or 'Peer'}] {d.get('summary') or ''}".strip()
+                for d in (ag_snap.get("decisions") or [])
+                if d.get("summary")
+            ]
+            ag_actions = [
+                f"[{a.get('owner') or 'Peer'}] {a.get('task') or ''}"
+                + (f"（截止：{a.get('deadline')}）" if a.get("deadline") else "")
+                for a in (ag_snap.get("action_items") or [])
+                if a.get("task") and a.get("status") != "dismissed"
+            ]
             if cp is not None:
                 res = cp.summarize_recent(window_sec=3600.0)
+                decisions_out = ag_decisions or (res.get("key_points") or [])
+                actions_out = ag_actions
+                open_qs = res.get("open_questions") or []
                 self._send_json(
                     {
                         "summary": res.get("summary") or "暂无内容",
-                        "decisions": res.get("key_points") or [],
-                        "actions": res.get("open_questions") or [],
+                        "decisions": decisions_out,
+                        "actions": actions_out,
+                        "open_questions": open_qs,
                         "used_llm": bool(res.get("used_llm", False)),
                         "glossary_suggestions": cands,
                     }
@@ -818,8 +1003,9 @@ class _Handler(BaseHTTPRequestHandler):
                 self._send_json(
                     {
                         "summary": f"本次会话共记录 {len(hist)} 条双语对话。",
-                        "decisions": [],
-                        "actions": [],
+                        "decisions": ag_decisions,
+                        "actions": ag_actions,
+                        "open_questions": [],
                         "used_llm": False,
                         "glossary_suggestions": cands,
                     }

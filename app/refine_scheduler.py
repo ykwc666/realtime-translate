@@ -15,6 +15,7 @@ class RefineScheduler:
         self._cv = threading.Condition(self._lock)
         self._queue: list[tuple[str, float, object]] = []  # (channel, submitted_t, fn)
         self._paused = False
+        self._running = False
         self._closed = False
         self._dropped = 0
         self._thread = threading.Thread(
@@ -26,6 +27,11 @@ class RefineScheduler:
     def dropped(self) -> int:
         with self._lock:
             return self._dropped
+
+    def is_busy(self) -> bool:
+        """返回后台翻译精修器当前是否正在运行或有排队任务（供 Agent Stage-2 礼让 CPU 核心）。"""
+        with self._lock:
+            return bool(self._running or self._queue)
 
     def set_paused(self, paused: bool) -> None:
         with self._cv:
@@ -82,10 +88,15 @@ class RefineScheduler:
                     except Exception:  # noqa: BLE001
                         pass
                 continue
+            with self._lock:
+                self._running = True
             try:
                 fn()
             except Exception as exc:  # noqa: BLE001
                 print(f"[mt-refine-worker error] {exc}")
+            finally:
+                with self._lock:
+                    self._running = False
 
 
 _REFINE_SCHED_LOCK = threading.Lock()

@@ -639,9 +639,10 @@ class PersistentMemoryStore:
             d_scores = [sc for _rid, _r, sc in dense_hits]
             d_max = max(d_scores)
             d_min = min(d_scores)
-            d_span = max(d_max - d_min, 1e-4)
+            d_span = d_max - d_min
             dense_norm: dict[int, float] = {
-                rid: (sc - d_min) / d_span for rid, _r, sc in dense_hits
+                rid: (1.0 if d_span < 1e-4 else (sc - d_min) / d_span)
+                for rid, _r, sc in dense_hits
             }
             bm25_max = max((sc for _rid, _r, sc in bm25_hits), default=0.0)
             bm25_scale = max(bm25_max, 8.0)
