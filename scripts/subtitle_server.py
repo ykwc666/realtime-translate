@@ -458,11 +458,10 @@ _HTML = r"""<!DOCTYPE html>
       } else {
         aBox.innerHTML = acts.map(function (a) {
           var done = a.status === "done";
-          var stTag = a.stage === "llm_refined" ? '<span class="refine-tag done">🧠精修</span>' : '<span class="refine-tag">⚡快卡</span>';
           return '<div class="term-item" style="align-items:flex-start;">' +
             '<input type="checkbox" data-aid="' + esc(a.id) + '"' + (done ? " checked" : "") + ' style="margin-top:3px;"/>' +
             '<div style="flex:1;' + (done ? "text-decoration:line-through;opacity:0.55;" : "") + '">' +
-            '<div><span class="spk-badge">' + esc(a.owner || "Peer") + '</span> ' + stTag +
+            '<div><span class="spk-badge">' + esc(a.owner || "Peer") + '</span>' +
             (a.deadline ? ' <span style="color:#fcd34d;">⏰' + esc(a.deadline) + '</span>' : '') + '</div>' +
             '<div style="margin-top:3px;color:#e5e7eb;">' + esc(a.task || "") + '</div>' +
             (a.evidence_utt_id ? '<div style="font-size:11px;color:#8b95a5;">溯源 #' + esc(a.evidence_utt_id) + '</div>' : '') +
@@ -488,7 +487,6 @@ _HTML = r"""<!DOCTYPE html>
         cBox.innerHTML = cits.slice(0, 6).map(function (c) {
           return '<div class="reply-box" style="font-size:12px;">' +
             '<div style="color:#93c5fd;font-weight:600;margin-bottom:3px;">' + esc(c.citation || "") + '</div>' +
-            (c.synthesized_answer ? '<div style="color:#6ee7b7;margin-bottom:4px;">🧠 ' + esc(c.synthesized_answer) + '</div>' : '') +
             '<div style="color:#e5e7eb;">' + esc(c.src || "") + '</div>' +
             (c.tgt ? '<div style="color:#9ca3af;">' + esc(c.tgt) + '</div>' : '') +
             '</div>';

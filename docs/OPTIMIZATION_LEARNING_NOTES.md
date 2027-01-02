@@ -225,4 +225,18 @@ flowchart LR
   - **双层根因**：① BM25 与 N-gram 两条字面腿对单字停用词碰撞重复计票；② `multilingual-e5` 余弦分数各向异性集中在 `[0.75, 0.95]`，`min_score=0.25` 放进了低排位无关文档，导致“BM25 单字误命中（1/61）+ Dense 第 8 名（1.6/68）”反超“Dense 第 1 名（1.6/61）”。
   - **修复**：改为 **双轨正交标定融合（Relative-Score Convex Fusion）**——Dense 在候选集内做 Min-Max 归一化凸显语义相对优势，BM25 按饱和置信度 `min(1.0, score / max(bm25_max, 8.0))` 折算，仅多词/专词强命中才拿满 `0.35` 权重；最终一举将 Hybrid Recall@1 从 `79.2%` 拉升至 **`92.3%`**、Recall@3 **`100%`**、MRR **`0.955`**。
 
+### 9. 主动式 Agent 补齐 Web 驾驶舱 + 0ms 跨人头委派归属 + 理性回退“自动后台 0.8B 精修”（`app/meeting_agent.py` + `scripts/subtitle_server.py`）
+- **保留的高价值、零副作用升级**：
+  1. **Web 驾驶舱 `🤖 Agent` 实时抽屉**（[scripts/subtitle_server.py](file:///D:/xuanjian/realtime-translate/scripts/subtitle_server.py)）：补齐此前“有后端 5 个 API 无前端入口”的断层，支持跨会议 SQLite+ONNX 语义检索、自动引用卡片、按人头行动项勾选、实时决议与 HITL 术语一键「采纳 / 忽略」。
+  2. **修复 `/api/session/summary` 语义错位 Bug**：此前错误把 `summarize_recent()` 的 `open_questions` 塞进了 `actions` 字段；现优先合入 `ProactiveMeetingAgent` 实时沉淀的真实 `action_items` 与 `decisions`。
+  3. **0ms 跨人头委派归属纠偏**（`extract_delegated_owner()`）：此前 `Alex` 说 *"Bob, could you fix the Redis lock before Friday?"* 会把责任人错归给说话人 `Alex`；新增中英委派识别（含中文非贪婪人名匹配 `[\u4e00-\u9fff]{2,4}?`，避免 `让小李下周跟进` 误吞 `下周`），在 20 轮含 4 条跨人头指派的评测集上将责任人归属准确率从 **`50.0%` 提升至 `100.0%`**，主动路由 F1 升至 **`97.3%`**，热路径单轮开销仅 `~3 ms`。
+- **数据驱动理性回退复盘：为什么最终删掉“Stage-2 自动后台 `Qwen3.5-0.8B` 精修”？**
+  - **曾尝试的方案**：对触发的行动项和历史引用，在后台单 Worker 线程自动调本地 `Qwen3.5-0.8B-Q4_K_M`（GBNF JSON Schema）压缩任务文案并合成 1 句 RAG 直答。
+  - **真机实测暴露的 3 个硬伤**（AMD Ryzen 7 4800H 纯 CPU）：
+    1. **8 核抢核与延迟代价过大**：`Qwen3.5-0.8B` 启动默认占 6 线程（`t=6/tb=6`）、常驻 **`~600 MB`** 内存，单次行动项精修 **`1.81 s`**、RAG 合成 **`2.30 s`**；破坏了“仅用户手动点 Copilot 才懒加载”的克制原则，一旦与实时 ASR / `Hy-MT3-1.8B` 窗口重叠就会抢占 8 核物理资源；
+    2. **0.8B 小模型实测幻觉频发**：初版允许输出 `is_action: false` 过滤误报时，实测把合法委派任务直接误删；去掉 `is_action` 后又把 `"before Friday afternoon"` 瞎编成不存在的日期 **`2024-05-20 17:00`**；
+    3. **投入产出比不成立**：为了把 28 字原话缩写成 15 字，牺牲 600 MB 常驻内存 + 8 核抢核风险 + 幻觉风险，违背 BabelLive “一切给实时同传让路”的架构底线。
+  - **最终决策**：彻底删除 Stage-2 自动后台 LLM 精修，保留 **0ms 委派归属 + Web Agent 抽屉 + SQLite+ONNX 标定融合 RAG**，将 `Qwen3.5-0.8B` 严格收敛在用户手动按需触发的 Copilot（触发时主动暂停 `Hy-MT3` 让核）。
+  - **面试怎么讲**：这与“回退 AVX2 q8 KV”“回退激进 AGC2”“否决 FireRedASR2-CTC 作为默认”共同构成 **4 次真实硬件实测驱动的理性回退案例**——展示的不是盲目堆大模型，而是对 8 核端侧算力预算、延迟底线与小模型幻觉边界的清醒掌控。
+
 > 💡 **面试加分金句**：当被问到“为什么不用最新的端到端全双工同传大模型（如 Hibiki / Qwen3-Omni）？”时，可直接回答：**“调研过端到端全双工同传，但在无独显 8 核 CPU 端侧场景下，采用 `自适应 GTCRN + TEN-VAD + Smart Turn v3.2 + 双轨专精 ASR + LocalAgreement-2 + Opus-MT/Hy-MT3 快慢双级翻译 + CAM++ 声纹分离` 的级联架构，能在 88ms 首字可见、强术语可控性、零幻觉和可解释性之间拿到当前硬件的最优帕累托前沿。”**
