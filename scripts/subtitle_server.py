@@ -630,7 +630,14 @@ _HTML = r"""<!DOCTYPE html>
         var rs = d.replies || [];
         if (!rs.length) { out.textContent = "暂无建议"; return; }
         var tag = d.used_llm ? "🧠 本地 LLM" : "⚡ 离线模板回退";
-        out.innerHTML = '<div style="margin-bottom:8px;"><span class="badge-llm">' + tag + '</span></div>' +
+        var cits = d.rag_citations || [];
+        var citHtml = cits.length
+          ? '<div style="margin-bottom:8px;padding:6px 8px;border-radius:6px;background:rgba(52,211,153,0.10);border:1px solid rgba(52,211,153,0.30);font-size:11px;color:#6ee7b7;">' +
+            '<b>📚 已引用跨会议记忆：</b>' +
+            cits.map(function (c) { return '<div style="margin-top:2px;color:#d1fae5;">' + esc(c.citation) + ' ' + esc((c.src || c.tgt || "").slice(0, 80)) + '</div>'; }).join("") +
+            '</div>'
+          : "";
+        out.innerHTML = '<div style="margin-bottom:8px;"><span class="badge-llm">' + tag + '</span></div>' + citHtml +
           rs.map(function (r, idx) {
             return '<div class="reply-box"><div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:4px;">' +
               '<b>' + esc(r.style || "reply") + '</b>' +
@@ -741,6 +748,7 @@ class _Handler(BaseHTTPRequestHandler):
     memory_store: Any = None
     agent: Any = None
     speak_cb: Any = None
+    speaker_tracker_getter: Any = None
 
     def log_message(self, fmt: str, *args) -> None:  # noqa: A003
         return
@@ -897,9 +905,29 @@ class _Handler(BaseHTTPRequestHandler):
             if mem is not None and hasattr(mem, "rename_speaker"):
                 mem_updated = mem.rename_speaker(old_id, new_name)
             ms = self.memory_store
+            vp = None
+            getter = self.speaker_tracker_getter
+            if callable(getter):
+                try:
+                    trk = getter()
+                    if trk is not None and hasattr(trk, "rename"):
+                        vp = trk.rename(old_id, new_name)
+                except Exception:  # noqa: BLE001
+                    vp = None
             if ms is not None and hasattr(ms, "rename_speaker"):
-                ms.rename_speaker(old_id, new_name)
-            self._send_json({"ok": True, "id": old_id, "name": new_name, "memory_updated": mem_updated})
+                try:
+                    ms.rename_speaker(old_id, new_name, voiceprint=vp)
+                except TypeError:
+                    ms.rename_speaker(old_id, new_name)
+            self._send_json(
+                {
+                    "ok": True,
+                    "id": old_id,
+                    "name": new_name,
+                    "memory_updated": mem_updated,
+                    "voiceprint_saved": vp is not None,
+                }
+            )
             return
         if route == "/api/agent/rag":
             ms = self.memory_store
@@ -1114,6 +1142,7 @@ def make_server(
     memory_store: Any = None,
     agent: Any = None,
     speak_cb: Any = None,
+    speaker_tracker_getter: Any = None,
 ) -> ThreadingHTTPServer:
     cls = type(
         "_BoundHandler",
@@ -1127,7 +1156,10 @@ def make_server(
             "memory": memory,
             "memory_store": memory_store,
             "agent": agent,
-            "speak_cb": speak_cb,
+            "speak_cb": staticmethod(speak_cb) if callable(speak_cb) else None,
+            "speaker_tracker_getter": (
+                staticmethod(speaker_tracker_getter) if callable(speaker_tracker_getter) else None
+            ),
         },
     )
     return _BabelLiveHTTPServer((host, port), cls)
@@ -1146,6 +1178,7 @@ def serve_in_thread(
     memory_store: Any = None,
     agent: Any = None,
     speak_cb: Any = None,
+    speaker_tracker_getter: Any = None,
 ) -> tuple[ThreadingHTTPServer, threading.Thread]:
     httpd = make_server(
         host,
@@ -1159,6 +1192,7 @@ def serve_in_thread(
         memory_store=memory_store,
         agent=agent,
         speak_cb=speak_cb,
+        speaker_tracker_getter=speaker_tracker_getter,
     )
     t = threading.Thread(target=httpd.serve_forever, name="subtitle-http", daemon=True)
     t.start()

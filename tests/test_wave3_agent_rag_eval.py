@@ -297,3 +297,120 @@ def test_agent_delegation_owner_extraction_and_web_ui_drawer(tmp_path: Path) -> 
             agent.close()
     finally:
         store.close()
+
+
+def test_rag_augmented_copilot_and_cross_meeting_voiceprint_persistence(tmp_path: Path) -> None:
+    import numpy as np
+    from app.context_memory import DialogueMemory
+    from app.meeting_copilot import MeetingCopilot
+    from app.speaker_id import OnlineSpeakerTracker
+
+    # --- 1) RAG-Augmented Copilot：回复建议自动查跨会议记忆并注入 Prompt ---
+    store = PersistentMemoryStore(tmp_path / "w2.db", enable_dense=False)
+    gs = GlossaryStore(tmp_path / "g.json")
+    mem = DialogueMemory(max_turns=8)
+    try:
+        store.add_turn(
+            session_id="2026-12-26",
+            channel="peer",
+            speaker="Alex",
+            src="We decided to trim quarterly cloud infrastructure bills by thirty percent.",
+            tgt="本季度我们决定把云端算力开支削减三成。",
+            utt_id=1,
+        )
+        mem.add_turn(
+            channel="peer",
+            src="How much did we trim from quarterly cloud infrastructure bills?",
+            tgt="我们季度云基础设施开支削减了多少？",
+            src_lang="en",
+            tgt_lang="zh",
+            speaker="Bob",
+        )
+
+        captured_prompts: list[str] = []
+
+        class _CaptureLlm:
+            model_path = "models/llm/Qwen3.5-0.8B-Q4_K_M.gguf"
+
+            def chat_text(self, messages, **kwargs) -> str:  # noqa: ANN001
+                captured_prompts.append(messages[1]["content"])
+                return json.dumps(
+                    {
+                        "replies": [
+                            {"style": "concise", "text": "We agreed on a 30% cut this quarter."},
+                            {"style": "polite", "text": "Per our Dec 26 meeting, we set a 30% reduction."},
+                            {"style": "technical", "text": "Cloud infra spend target is down 30% per [2026-12-26 #1 · Alex]."},
+                        ]
+                    }
+                )
+
+        cp = MeetingCopilot(
+            mem, gs, llm_client=_CaptureLlm(), memory_store=store, session_id="2027-01-02"
+        )
+        res = cp.suggest_replies(n=3)
+        assert res["used_llm"] is True
+        assert len(res["rag_citations"]) >= 1
+        assert res["rag_citations"][0]["citation"] == "[2026-12-26 #1 · Alex]"
+        assert captured_prompts and "Past meeting facts" in captured_prompts[0]
+        assert "thirty percent" in captured_prompts[0]
+
+        # 离线回退也自动带出真实跨会议引用
+        cp_off = MeetingCopilot(
+            mem, gs, llm_client=None, memory_store=store, session_id="2027-01-02"
+        )
+        res_off = cp_off.suggest_replies(n=3)
+        assert res_off["used_llm"] is False
+        assert any("[2026-12-26 #1 · Alex]" in r["text"] for r in res_off["replies"])
+
+        # --- 2) 跨会议 192 维 CAM++ 声纹持久化（杜绝次日 Bob 误占 Peer-1→Alex） ---
+        rng = np.random.default_rng(7)
+        alex_vec = rng.standard_normal(192).astype(np.float32)
+        alex_vec /= np.linalg.norm(alex_vec)
+        bob_vec = rng.standard_normal(192).astype(np.float32)
+        bob_vec -= np.dot(bob_vec, alex_vec) * alex_vec  # 正交，确保为不同说话人
+        bob_vec /= np.linalg.norm(bob_vec)
+
+        # 会议 1：Alex 首次开口标为 Peer-1，随后经 HTTP API 改名为 Alex 并持久化 192 维声纹
+        trk1 = OnlineSpeakerTracker(threshold=0.52)
+        m1 = trk1.assign_embedding(alex_vec)
+        assert m1.speaker_id == "Peer-1"
+
+        httpd, _ = serve_in_thread(
+            host="127.0.0.1",
+            port=0,
+            state_path=tmp_path / "sub2.json",
+            memory_store=store,
+            speaker_tracker_getter=lambda: trk1,
+        )
+        port = httpd.server_address[1]
+        try:
+            req = urllib.request.Request(
+                f"http://127.0.0.1:{port}/api/speakers/rename",
+                method="POST",
+                data=json.dumps({"id": "Peer-1", "name": "Alex"}).encode("utf-8"),
+                headers={"Content-Type": "application/json"},
+            )
+            with _LOCAL.open(req, timeout=3.0) as resp:
+                rn = json.loads(resp.read().decode("utf-8"))
+            assert rn["ok"] is True
+            assert rn["voiceprint_saved"] is True
+        finally:
+            httpd.shutdown()
+            httpd.server_close()
+
+        # 同一场会议 Alex 再次发言直接输出 Alex
+        alex_noisy = alex_vec + 0.08 * rng.standard_normal(192).astype(np.float32)
+        alex_noisy /= np.linalg.norm(alex_noisy)
+        assert trk1.assign_embedding(alex_noisy).speaker_id == "Alex"
+
+        # 会议 2：新建 tracker 并加载持久化声纹；Bob 先开口不会冒领 Alex，而是拿到 Peer-1；Alex 后开口直接认出本人！
+        saved_vps = store.list_speaker_voiceprints()
+        assert len(saved_vps) == 1 and saved_vps[0][0] == "Alex"
+        assert saved_vps[0][1].shape == (192,)
+
+        trk2 = OnlineSpeakerTracker(threshold=0.52)
+        assert trk2.seed_profiles(saved_vps) == 1
+        assert trk2.assign_embedding(bob_vec).speaker_id == "Peer-1"
+        assert trk2.assign_embedding(alex_noisy).speaker_id == "Alex"
+    finally:
+        store.close()

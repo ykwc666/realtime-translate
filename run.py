@@ -298,7 +298,13 @@ def main(argv: list[str] | None = None) -> int:
         copilot_llm = shared_llm
     else:
         copilot_llm = create_copilot_llm_translator()
-    copilot = MeetingCopilot(memory, glossary_store, llm_client=copilot_llm)
+    copilot = MeetingCopilot(
+        memory,
+        glossary_store,
+        llm_client=copilot_llm,
+        memory_store=memory_store,
+        session_id=session_tag,
+    )
     subtitle_writer = None
     subtitle_httpd = None
     pipe = None
@@ -330,6 +336,7 @@ def main(argv: list[str] | None = None) -> int:
                 memory_store=memory_store,
                 agent=meeting_agent,
                 speak_cb=_speak_reply,
+                speaker_tracker_getter=lambda: getattr(pipe, "_peer_speaker_tracker", None),
             )
             if args.overlay:
                 from app.overlay_ui import start_overlay_in_thread
@@ -367,6 +374,7 @@ def main(argv: list[str] | None = None) -> int:
             memory=memory,
             glossary=glossary_store,
             llm_client=shared_llm,
+            memory_store=memory_store,
         )
         # 生产接线：触发 Copilot 时自动暂停后台 Hy-MT3 精修让出 CPU 核心
         from app.dual_track import get_refine_scheduler

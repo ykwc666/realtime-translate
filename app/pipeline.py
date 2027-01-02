@@ -67,6 +67,7 @@ class TranslatePipeline:
         memory=None,
         glossary=None,
         llm_client=None,
+        memory_store=None,
     ) -> None:  # noqa: ANN001
         if progressive_boot is None:
             progressive_boot = bool(getattr(config, "PROGRESSIVE_BOOT", False))
@@ -75,6 +76,8 @@ class TranslatePipeline:
         self.memory = memory
         self.glossary = glossary
         self.llm_client = llm_client
+        self.memory_store = memory_store
+        self._peer_speaker_tracker = None
         self._boot_pool: ThreadPoolExecutor | None = None
         self._boot_futures: list[Future] = []
         self._boot_done = threading.Event()
@@ -332,6 +335,19 @@ class TranslatePipeline:
         if self.subtitle_writer is not None:
             engine.subtitle_writer = self.subtitle_writer
         engine.event_bus = self.event_bus
+        spk_tracker = getattr(engine, "speaker_tracker", None)
+        if spk_tracker is not None:
+            self._peer_speaker_tracker = spk_tracker
+            ms = getattr(self, "memory_store", None)
+            if ms is not None and hasattr(ms, "list_speaker_voiceprints"):
+                try:
+                    saved = ms.list_speaker_voiceprints()
+                    if saved:
+                        seeded = spk_tracker.seed_profiles(saved)
+                        if seeded:
+                            print(f"[speaker] 已载入 {seeded} 条跨会议持久化声纹", flush=True)
+                except Exception:  # noqa: BLE001
+                    pass
 
     def close(self) -> None:
         pool = getattr(self, "_boot_pool", None)

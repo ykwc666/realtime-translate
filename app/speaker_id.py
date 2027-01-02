@@ -84,6 +84,7 @@ class OnlineSpeakerTracker:
         self._extractor: Any = None
         self._load_failed = False
         self._centroids: list[tuple[str, np.ndarray, int]] = []  # (label, unit_vec, count)
+        self._seeded_labels: set[str] = set()  # 跨会议持久化加载的具名声纹（如 Alex）
         self._last_label: str = ""
 
     def has_model(self) -> bool:
@@ -97,7 +98,54 @@ class OnlineSpeakerTracker:
     def reset(self) -> None:
         with self._lock:
             self._centroids.clear()
+            self._seeded_labels.clear()
             self._last_label = ""
+
+    def seed_profiles(self, profiles: list[tuple[str, np.ndarray]]) -> int:
+        """启动时注入跨会议持久化的 192 维具名声纹（如 Alex），下次开会一开口直接认出本人。"""
+        added = 0
+        with self._lock:
+            existing = {lbl for lbl, _c, _cnt in self._centroids}
+            for name, raw_vec in profiles:
+                lbl = str(name or "").strip()
+                if not lbl or lbl in existing:
+                    continue
+                v = np.asarray(raw_vec, dtype=np.float32).reshape(-1)
+                norm = float(np.linalg.norm(v))
+                if v.size == 0 or norm <= 1e-8 or not np.isfinite(norm):
+                    continue
+                self._centroids.append((lbl, (v / norm).astype(np.float32), 3))
+                self._seeded_labels.add(lbl)
+                existing.add(lbl)
+                added += 1
+        return added
+
+    def get_centroid(self, label: str) -> np.ndarray | None:
+        """返回指定说话人当前的归一化 192 维声纹质心（供改名时持久化到 SQLite）。"""
+        target = str(label or "").strip()
+        if not target:
+            return None
+        with self._lock:
+            for lbl, vec, _cnt in self._centroids:
+                if lbl == target:
+                    return vec.copy()
+        return None
+
+    def rename(self, old_label: str, new_name: str) -> np.ndarray | None:
+        """在线重命名说话人质心标签（Peer-1 → Alex），并返回其声纹质心供跨会议持久化。"""
+        old = str(old_label or "").strip()
+        new = str(new_name or "").strip()
+        if not old or not new:
+            return None
+        with self._lock:
+            for idx, (lbl, vec, cnt) in enumerate(self._centroids):
+                if lbl == old or lbl == new:
+                    self._centroids[idx] = (new, vec, cnt)
+                    self._seeded_labels.add(new)
+                    if self._last_label == old:
+                        self._last_label = new
+                    return vec.copy()
+        return None
 
     def _ensure_extractor(self) -> Any | None:
         if self._extractor is not None:
@@ -177,8 +225,15 @@ class OnlineSpeakerTracker:
                 self._last_label = lbl
                 return SpeakerMatch(lbl, best_sim, False, elapsed_ms)
 
-            if len(self._centroids) < self.max_speakers:
-                lbl = f"{self.label_prefix}-{len(self._centroids) + 1}"
+            # 匿名新说话人单独计数（Peer-1 / Peer-2），不与跨会议具名声纹（如 Alex）冲突或抢名
+            anon_count = sum(1 for lbl, _c, _cnt in self._centroids if lbl not in self._seeded_labels)
+            if anon_count < self.max_speakers:
+                existing_labels = {lbl for lbl, _c, _cnt in self._centroids}
+                n_idx = anon_count + 1
+                lbl = f"{self.label_prefix}-{n_idx}"
+                while lbl in existing_labels:
+                    n_idx += 1
+                    lbl = f"{self.label_prefix}-{n_idx}"
                 self._centroids.append((lbl, v.copy(), 1))
                 self._last_label = lbl
                 return SpeakerMatch(lbl, max(0.0, best_sim), True, elapsed_ms)

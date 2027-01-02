@@ -169,11 +169,16 @@ class MeetingCopilot:
         glossary: GlossaryStore,
         llm_client: LlmTranslator | None = None,
         pause_refine_cb: Any = None,
+        memory_store: Any = None,
+        session_id: str | None = None,
     ) -> None:
         self.memory = memory
         self.glossary = glossary
         self.llm_client = llm_client
         self.pause_refine_cb = pause_refine_cb
+        # 可选跨会议 SQLite+ONNX Hybrid RAG 记忆库，用于回复建议自动引用历史决议/数据
+        self.memory_store = memory_store
+        self.session_id = session_id
         self._rolling_summary: str = ""
         self._rolling_last_ts: float = 0.0
 
@@ -289,21 +294,64 @@ class MeetingCopilot:
             "used_llm": False,
         }
 
+    def _retrieve_cross_meeting_context(self, query: str, top_k: int = 2) -> list[dict[str, Any]]:
+        """在生成回复前用 ~7ms 跨会议 Hybrid RAG 检索相关历史事实（零额外常驻开销）。"""
+        ms = self.memory_store
+        q = (query or "").strip()
+        if ms is None or not q or not hasattr(ms, "search_hybrid"):
+            return []
+        try:
+            hits = ms.search_hybrid(q, exclude_session=self.session_id, top_k=top_k)
+        except Exception:  # noqa: BLE001
+            return []
+        has_dense = bool(getattr(ms, "has_dense_embedder", False))
+        min_sc = 0.45 if has_dense else 0.015
+        out: list[dict[str, Any]] = []
+        for h in hits:
+            if float(getattr(h, "score", 0.0)) < min_sc:
+                continue
+            out.append(
+                {
+                    "citation": h.citation,
+                    "session_id": h.session_id,
+                    "utt_id": h.utt_id,
+                    "speaker": h.speaker,
+                    "src": h.src,
+                    "tgt": h.tgt,
+                    "score": h.score,
+                }
+            )
+        return out
+
     def suggest_replies(self, n: int = 3) -> dict[str, Any]:
         turns = self.memory.recent(8)
         peer_turns = [t for t in turns if t.channel == "peer"]
-        last_peer = peer_turns[-1].src if peer_turns else (turns[-1].src if turns else "")
+        last_turn = peer_turns[-1] if peer_turns else (turns[-1] if turns else None)
+        last_peer = last_turn.src if last_turn is not None else ""
+        rag_query = (
+            f"{last_turn.src} {last_turn.tgt}".strip() if last_turn is not None else ""
+        )
+        rag_citations = self._retrieve_cross_meeting_context(rag_query, top_k=2)
 
         if self._can_use_llm_for_copilot() and turns:
+            user_body = _turns_to_monolingual(turns, "en")
+            if rag_citations:
+                facts = "\n".join(
+                    f"{c['citation']} {c['src'] or c['tgt']}" for c in rag_citations
+                )
+                user_body = (
+                    "Past meeting facts (ground replies in exact numbers/decisions if relevant):\n"
+                    f"{facts}\n\nRecent conversation:\n{user_body}"
+                )
             messages = [
                 {
                     "role": "system",
                     "content": (
                         f"Generate {int(n)} natural spoken English reply suggestions for Me "
-                        "(styles: concise, polite, technical). Return strict JSON."
+                        "(styles: concise, polite, technical). Ground replies in past meeting facts if provided. Return strict JSON."
                     ),
                 },
-                {"role": "user", "content": _turns_to_monolingual(turns, "en")},
+                {"role": "user", "content": user_body},
             ]
             try:
                 raw = self._call_chat_structured(
@@ -320,24 +368,31 @@ class MeetingCopilot:
                     if isinstance(r, dict) and str(r.get("text") or "").strip()
                 ][:n]
                 if replies:
-                    return {"replies": replies, "used_llm": True}
+                    return {"replies": replies, "used_llm": True, "rag_citations": rag_citations}
             except LlmError as exc:
                 print(f"[copilot] replies LLM fallback: {exc}")
 
-        # 离线实用回退模板
+        # 离线实用回退模板（命中跨会议记忆时直接带出真实历史依据）
         ctx_snip = f' regarding "{last_peer[:48]}"' if last_peer else ""
+        if rag_citations:
+            top_fact = rag_citations[0]
+            fact_text = (top_fact.get("src") or top_fact.get("tgt") or "")[:90]
+            tech_reply = f"Per our previous note {top_fact['citation']}: {fact_text}"
+        else:
+            tech_reply = "Let's check the metrics and edge cases first, then confirm the rollout timeline."
         fallback = [
             {"style": "concise", "text": "Got it—that makes sense. Let's move forward with that."},
             {
                 "style": "polite",
                 "text": f"Thanks for bringing that up{ctx_snip}. Could you share a bit more detail?",
             },
-            {
-                "style": "technical",
-                "text": "Let's check the metrics and edge cases first, then confirm the rollout timeline.",
-            },
+            {"style": "technical", "text": tech_reply},
         ]
-        return {"replies": fallback[: max(1, int(n))], "used_llm": False}
+        return {
+            "replies": fallback[: max(1, int(n))],
+            "used_llm": False,
+            "rag_citations": rag_citations,
+        }
 
     def generate_post_meeting_summary(
         self,

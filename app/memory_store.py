@@ -242,14 +242,18 @@ class PersistentMemoryStore:
                 CREATE TABLE IF NOT EXISTS speaker_profiles (
                     speaker_key TEXT PRIMARY KEY,
                     display_name TEXT NOT NULL,
-                    updated_ts REAL NOT NULL
+                    updated_ts REAL NOT NULL,
+                    voiceprint BLOB
                 );
                 """
             )
-            # 兼容旧库自动迁移：补齐 embedding BLOB 列
+            # 兼容旧库自动迁移：补齐 turns.embedding BLOB 与 speaker_profiles.voiceprint BLOB
             cols = {str(r[1]) for r in cur.execute("PRAGMA table_info(turns)").fetchall()}
             if "embedding" not in cols:
                 cur.execute("ALTER TABLE turns ADD COLUMN embedding BLOB")
+            sp_cols = {str(r[1]) for r in cur.execute("PRAGMA table_info(speaker_profiles)").fetchall()}
+            if "voiceprint" not in sp_cols:
+                cur.execute("ALTER TABLE speaker_profiles ADD COLUMN voiceprint BLOB")
             self._conn.commit()
 
     def close(self) -> None:
@@ -360,16 +364,42 @@ class PersistentMemoryStore:
             updated += len(pairs)
         return updated
 
-    def rename_speaker(self, old_id: str, new_name: str, *, session_id: str | None = None) -> int:
+    def rename_speaker(
+        self,
+        old_id: str,
+        new_name: str,
+        *,
+        session_id: str | None = None,
+        voiceprint: np.ndarray | None = None,
+    ) -> int:
         old = (old_id or "").strip()
         new = (new_name or "").strip()
         if not old or not new:
             return 0
+        vp_blob: bytes | None = None
+        if voiceprint is not None:
+            arr = np.asarray(voiceprint, dtype=np.float32).reshape(-1)
+            norm = float(np.linalg.norm(arr))
+            if arr.size > 0 and norm > 1e-8 and np.isfinite(norm):
+                vp_blob = vec_to_blob(arr / norm)
+        now = time.time()
         with self._lock:
             cur = self._conn.cursor()
+            if vp_blob is not None:
+                # 声纹以具名 display_name 为键持久化，避免跨会议时匿名标签 Peer-1 被他人误占
+                cur.execute(
+                    "INSERT OR REPLACE INTO speaker_profiles(speaker_key, display_name, updated_ts, voiceprint) "
+                    "VALUES (?, ?, ?, ?)",
+                    (new, new, now, vp_blob),
+                )
+            # 保留本次会话的别名映射（若原旧键无声纹则不覆盖已有具名声纹）
             cur.execute(
-                "INSERT OR REPLACE INTO speaker_profiles(speaker_key, display_name, updated_ts) VALUES (?, ?, ?)",
-                (old, new, time.time()),
+                "INSERT INTO speaker_profiles(speaker_key, display_name, updated_ts, voiceprint) "
+                "VALUES (?, ?, ?, ?) "
+                "ON CONFLICT(speaker_key) DO UPDATE SET "
+                "display_name = excluded.display_name, updated_ts = excluded.updated_ts, "
+                "voiceprint = COALESCE(excluded.voiceprint, speaker_profiles.voiceprint)",
+                (old, new, now, vp_blob),
             )
             if session_id:
                 cur.execute(
@@ -386,6 +416,24 @@ class PersistentMemoryStore:
             changed = int(cur.rowcount or 0)
             self._conn.commit()
             return changed
+
+    def list_speaker_voiceprints(self) -> list[tuple[str, np.ndarray]]:
+        """读取所有跨会议持久化的具名 192 维声纹（按 display_name 去重取最新）。"""
+        with self._lock:
+            rows = self._conn.execute(
+                "SELECT display_name, voiceprint FROM speaker_profiles "
+                "WHERE voiceprint IS NOT NULL ORDER BY updated_ts DESC"
+            ).fetchall()
+        seen: set[str] = set()
+        out: list[tuple[str, np.ndarray]] = []
+        for r in rows:
+            name = str(r["display_name"] or "").strip()
+            blob = r["voiceprint"]
+            if not name or not blob or name in seen:
+                continue
+            seen.add(name)
+            out.append((name, blob_to_vec(blob)))
+        return out
 
     def get_speaker_aliases(self) -> dict[str, str]:
         with self._lock:
