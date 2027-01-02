@@ -29,8 +29,8 @@ flowchart TB
     BUS(("EventBus 内存事件总线"))
 
     subgraph L4["4. 主动式会议 Agent & 三层 Hybrid RAG 平面"]
-        AGENT["🤖 ProactiveMeetingAgent<br/>2级触发路由 (F1 96.3%) · 5工具注册表 · HITL 术语挖词"]
-        RAG["🗄️ 三层持久化记忆 (SQLite FTS5 + INT8 ONNX 稠密向量)<br/>跨会议标定融合检索 (Recall@1 92.3% / @3 100%) · 按人头行动项 · 说话人名册"]
+        AGENT["🤖 ProactiveMeetingAgent (双轨代理)<br/>0ms 异步状态机 (F1 94.4% · 归属 100%) + 按需多步 Tool-Calling (ask_agent)"]
+        RAG["🗄️ 三层持久化记忆 (SQLite FTS5 + INT8 ONNX 稠密向量)<br/>跨会议标定融合 (Recall@1 92.3% / @3 100%) + 多信号门禁 · 决策/待办/声纹名册"]
         COPILOT["💡 懒加载副驾：Qwen3.5-0.8B (GBNF JSON)<br/>RAG 跨会议引用回复 · 2分钟摘要 · 触发时暂停精修让核"]
     end
 
@@ -52,20 +52,20 @@ flowchart TB
 
 ---
 
-## 二、统一量化评测榜单（实测 Ryzen 7 4800H 纯 CPU · 一键复现）
+## 二、统一量化评测榜单（实测 Ryzen 7 4800H 纯 CPU）
 
-运行 `python eval/run_benchmark.py` 可完整复现实时同传与 Agent/RAG 多维指标（详见 [BENCHMARK_SCOREBOARD.md](docs/BENCHMARK_SCOREBOARD.md)）：
+运行 `python eval/run_benchmark.py` 可一键复现 **Agent / Hybrid RAG / 多信号门禁 / 术语边界 / LocalAgreement-2** 全部自动化指标；真实语音端侧指标详见 [BENCHMARK_SCOREBOARD.md](docs/BENCHMARK_SCOREBOARD.md) 与 [OPTIMIZATION_LEARNING_NOTES.md](docs/OPTIMIZATION_LEARNING_NOTES.md)：
 
-| 维度 | 核心指标 | 基线 | **BabelLive 当前 SOTA** | 收益 |
+| 维度 | 核心指标 | 基线 | **BabelLive 实测结果** | 收益 |
 |---|---|---|---|---|
-| **英文 2-Pass ASR** | AMI + LibriSpeech WER | `6.7%` (SenseVoice en) | **`3.7%`** (`Parakeet-TDT-0.6B-v2`) | **-44.8% 错词率** |
-| **自适应神经降噪** | 持续风扇噪 RMS (`0.025`) | `0.025` (误触发 `1`) | **`0.00045`** (`GTCRN auto`, 误触发 `0`) | **-35 dB** |
-| **语音韵律判停** | `Smart Turn v3.2` 完句 vs 截断 | 静态静音时长 | **完句 `0.98` / 截断 `0.11`** | 纯 NumPy 提取误差 `9e-6` |
-| **同传防闪烁** | `LocalAgreement-2` 擦除削减率 | 原始回退 `88` tok | 锁定后 `5` tok | **-94.3% 闪烁** |
-| **快慢异构翻译** | 首稿延迟 / 精修模型 | 同步阻塞等待 | **快层 `88.4 ms` / `Hy-MT3-1.8B` `1.71 s`** | 0 阻塞 / 0 乱码 |
-| **多人声纹分离** | `3D-Speaker CAM++` 192d | 单一 `[对方]` | **~120 ms/句**（与 2-Pass 并行 **0 增耗**） | 声纹持久化跨会议认人 + 按人头归属 |
-| **主动式会议 Agent** | Trigger Precision / Recall / F1 | 手动按钮触发 | **`94.7%` / `100.0%` / `97.3%`** (`2.77ms/turn`) | 跨人头委派归属 `50%→100%` · 溯源 `100%` |
-| **跨会议 Hybrid RAG** | SQLite FTS5 + INT8 ONNX 标定融合 (26 问) | BM25+N-gram `69.2%` (同义 `25%`) | **Recall@1 `92.3%` / @3 `100%` / MRR `0.955`** (`8.8 ms`) | 同义改写 **`+62.5%`** · 单文件零外置库 |
+| **英文 2-Pass ASR** *(离线真音频)* | AMI + LibriSpeech WER | `6.7%` (SenseVoice en) | **`3.7%`** (`Parakeet-TDT-0.6B-v2`) | **-44.8% 错词率** |
+| **自适应神经降噪** *(离线真音频)* | 持续风扇噪 RMS (`0.025`) | `0.025` (误触发 `1`) | **`0.00045`** (`GTCRN auto`, 误触发 `0`) | **-35 dB** |
+| **语音韵律判停** *(离线真音频)* | `Smart Turn v3.2` 完句 vs 截断 | 静态静音时长 | **完句 `0.98` / 截断 `0.11`** | 纯 NumPy 提取误差 `9e-6` |
+| **同传防闪烁** *(一键复现)* | `LocalAgreement-2` 擦除削减率 | 原始回退 `88` tok | 锁定后 `5` tok | **-94.3% 闪烁** |
+| **快慢异构翻译** *(离线真音频)* | 21 句真实语音 P50 延迟 | 同步阻塞等待 | **快层 `58.4 ms` / `Hy-MT3-1.8B` `1,347.8 ms`** | 0 阻塞 / 0 乱码 |
+| **跨会议声纹认人** *(离线真音频)* | 9 位 MSLT 真人交叉矩阵 (`CAM++` 192d) | 重启后 `Peer-1` 串台 | **同人召回 `9/9 (100%)` / 异人误认 `0/72 (0%)`** | 384B float16 落盘 · 0 增耗 |
+| **主动式会议 Agent** *(一键复现)* | 28 轮对抗集 Trigger P / R / F1 | 手动按钮触发 | **`89.5%` / `100.0%` / `94.4%`** (异步入队 `0.07ms/轮`) | 跨人头委派 `50%→100%` · 完工自动闭环 |
+| **跨会议 Hybrid RAG** *(一键复现)* | SQLite FTS5 + INT8 ONNX (26 问 + 11 闲聊) | BM25+N-gram `73.1%` / 固定阈值闲聊 FPR `100%` | **Recall@1 `92.3%` / @3 `100%` / MRR `0.955`** (`~8–9 ms`) | 多信号门禁 TPR **`100%`** · 闲聊 FPR **`100%→9.1%`** |
 
 ---
 

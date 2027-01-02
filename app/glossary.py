@@ -4,12 +4,23 @@ from __future__ import annotations
 import json
 import re
 import threading
+import time
 from pathlib import Path
 from typing import Any
 
 from . import config
 
 DEFAULT_GLOSSARY_PATH = Path(config.ROOT) / "data" / "glossary.json"
+_ASCII_WORD_CHAR_RE = re.compile(r"[A-Za-z0-9_]")
+_STAT_THROTTLE_SEC = 1.0
+
+
+def _compile_term_pattern(term: str) -> re.Pattern[str]:
+    """为术语编译安全正则：起止为 ASCII 词字符时强制词边界，防止 'AI' 误命中 'said'。"""
+    esc = re.escape(term)
+    prefix = r"(?<![A-Za-z0-9_])" if (term and _ASCII_WORD_CHAR_RE.fullmatch(term[0])) else ""
+    suffix = r"(?![A-Za-z0-9_])" if (term and _ASCII_WORD_CHAR_RE.fullmatch(term[-1])) else ""
+    return re.compile(f"{prefix}{esc}{suffix}", re.IGNORECASE)
 
 
 class GlossaryStore:
@@ -19,12 +30,32 @@ class GlossaryStore:
         self.path = Path(path) if path is not None else DEFAULT_GLOSSARY_PATH
         self._lock = threading.Lock()
         self._entries: list[dict[str, str]] = []
+        self._compiled: list[tuple[dict[str, str], re.Pattern[str], re.Pattern[str] | None]] = []
         self._mtime: float = 0.0
+        self._last_stat_ts: float = 0.0
         self.reload()
 
+    def _rebuild_cache_unlocked(self) -> None:
+        """按词条长度降序预编译正则，支持最优先最长匹配与 lang='any' 双向匹配。"""
+        ordered = sorted(
+            self._entries,
+            key=lambda e: (max(len(e["src"]), len(e["tgt"])), len(e["src"])),
+            reverse=True,
+        )
+        compiled: list[tuple[dict[str, str], re.Pattern[str], re.Pattern[str] | None]] = []
+        for e in ordered:
+            src_pat = _compile_term_pattern(e["src"])
+            tgt_pat: re.Pattern[str] | None = None
+            if (e.get("lang") or "any") == "any" and e["tgt"].lower() != e["src"].lower():
+                tgt_pat = _compile_term_pattern(e["tgt"])
+            compiled.append((e, src_pat, tgt_pat))
+        self._compiled = compiled
+
     def _read_disk_unlocked(self) -> None:
+        self._last_stat_ts = time.monotonic()
         if not self.path.is_file():
             self._entries = []
+            self._compiled = []
             self._mtime = 0.0
             return
         try:
@@ -54,6 +85,7 @@ class GlossaryStore:
                 )
             self._entries = cleaned
             self._mtime = st.st_mtime
+            self._rebuild_cache_unlocked()
         except Exception as exc:  # noqa: BLE001
             print(f"[glossary] 读取失败 {self.path}: {exc}")
 
@@ -68,8 +100,13 @@ class GlossaryStore:
             self._mtime = self.path.stat().st_mtime
         except OSError:
             pass
+        self._last_stat_ts = time.monotonic()
 
-    def _maybe_hot_reload_unlocked(self) -> None:
+    def _maybe_hot_reload_unlocked(self, *, force: bool = False) -> None:
+        now = time.monotonic()
+        if not force and (now - self._last_stat_ts) < _STAT_THROTTLE_SEC:
+            return
+        self._last_stat_ts = now
         if not self.path.is_file():
             return
         try:
@@ -108,7 +145,7 @@ class GlossaryStore:
             "lang": (lang or "any").strip().lower(),
         }
         with self._lock:
-            self._maybe_hot_reload_unlocked()
+            self._maybe_hot_reload_unlocked(force=True)
             key = s.lower()
             for i, old in enumerate(self._entries):
                 if old["src"].lower() == key:
@@ -116,6 +153,7 @@ class GlossaryStore:
                     break
             else:
                 self._entries.append(entry)
+            self._rebuild_cache_unlocked()
             if persist:
                 self._save_disk_unlocked()
         return dict(entry)
@@ -125,12 +163,14 @@ class GlossaryStore:
         if not key:
             return False
         with self._lock:
-            self._maybe_hot_reload_unlocked()
+            self._maybe_hot_reload_unlocked(force=True)
             before = len(self._entries)
             self._entries = [e for e in self._entries if e["src"].lower() != key]
             changed = len(self._entries) != before
-            if changed and persist:
-                self._save_disk_unlocked()
+            if changed:
+                self._rebuild_cache_unlocked()
+                if persist:
+                    self._save_disk_unlocked()
             return changed
 
     def match_relevant(
@@ -140,30 +180,31 @@ class GlossaryStore:
         direction: str | None = None,
         max_items: int = 12,
     ) -> list[dict[str, str]]:
-        """筛选当前句命中的术语，纯 ASCII 术语启用词边界匹配防止 'ai' 误命中 'said'。"""
-        import re
-
-        hay = (text or "").lower()
-        if not hay:
+        """筛选当前句命中的术语（按最长优先、ASCII 词边界防误伤、lang='any' 支持双向匹配）。"""
+        raw = text or ""
+        if not raw.strip():
             return []
         dir_norm = (direction or "").strip().lower()
         with self._lock:
             self._maybe_hot_reload_unlocked()
             hits: list[dict[str, str]] = []
-            for e in self._entries:
+            for e, src_pat, tgt_pat in self._compiled:
                 el = e.get("lang") or "any"
                 if dir_norm and el != "any" and el != dir_norm:
                     continue
-                term_low = e["src"].lower()
-                if term_low.isascii() and re.fullmatch(r"[a-z0-9][a-z0-9_\-\s]*[a-z0-9]?", term_low):
-                    matched = bool(re.search(rf"(?<![a-z0-9_]){re.escape(term_low)}(?![a-z0-9_])", hay))
-                else:
-                    matched = term_low in hay
-                if matched:
+                if src_pat.search(raw):
                     hits.append(dict(e))
-                    if len(hits) >= max_items:
-                        break
-            return hits
+                elif el == "any" and tgt_pat is not None and tgt_pat.search(raw):
+                    hits.append(
+                        {
+                            "src": e["tgt"],
+                            "tgt": e["src"],
+                            "note": e.get("note", ""),
+                            "lang": "any",
+                        }
+                    )
+            hits.sort(key=lambda h: len(h["src"]), reverse=True)
+            return hits[: max(0, int(max_items))]
 
     def format_for_prompt(
         self,
@@ -182,15 +223,19 @@ class GlossaryStore:
         return "\n".join(lines)
 
     def apply_exact_hints(self, src_text: str, tgt_text: str, *, direction: str | None = None) -> str:
-        """用于 CT2 兜底路径：仅当原文含 ASCII 术语/专词且译文缺失时做安全替换检查。"""
+        """用于 CT2 兜底路径：仅在安全词边界下替换译文中残留的术语原文，绝不破坏子串（如 said）。"""
         out = tgt_text
         if not src_text or not out:
             return out
         for e in self.match_relevant(src_text, direction=direction):
             src_term = e["src"]
             tgt_term = e["tgt"]
-            if src_term.lower() in out.lower() and tgt_term.lower() not in out.lower():
-                out = re.sub(re.escape(src_term), tgt_term, out, flags=re.IGNORECASE)
+            if src_term.lower() == tgt_term.lower():
+                continue
+            src_pat = _compile_term_pattern(src_term)
+            tgt_pat = _compile_term_pattern(tgt_term)
+            if src_pat.search(out) and not tgt_pat.search(out):
+                out = src_pat.sub(lambda _m, rep=tgt_term: rep, out)
         return out
 
     def known_src_keys(self) -> set[str]:

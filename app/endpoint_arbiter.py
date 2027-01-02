@@ -82,18 +82,39 @@ class EndpointArbiter:
     def awaiting(self) -> bool:
         return self._candidate and not self._cut_done
 
-    def on_vad_candidate(self, asr_seq: int, now: float | None = None) -> ArbiterDecision:
-        """静音底限到达 → 候选切分；先 sync 到更新的 partial。"""
+    def on_vad_candidate(
+        self,
+        asr_seq: int,
+        now: float | None = None,
+        *,
+        partial_busy: bool = True,
+        text: str | None = None,
+        force_src_lang: str | None = None,
+        audio=None,  # noqa: ANN001
+    ) -> ArbiterDecision:
+        """静音底限到达 → 候选切分；仅当异步 partial 在途时等待 sync，否则立即判定避免白等 100ms。"""
         if self._cut_done:
             return ArbiterDecision(ArbiterAction.NONE, reason="already_cut")
         now = time.perf_counter() if now is None else now
-        sync_ms = float(getattr(config, "ENDPOINT_PARTIAL_SYNC_MS", 100)) / 1000.0
+        if text is not None:
+            self._last_text = text or ""
         self._candidate = True
+        self._completion_deadline = 0.0
+        if not partial_busy:
+            self._wait_seq = None
+            self._sync_deadline = now
+            return self._judge_text(
+                self._last_text, now, force_src_lang=force_src_lang, audio=audio
+            )
+        sync_ms = float(getattr(config, "ENDPOINT_PARTIAL_SYNC_MS", 100)) / 1000.0
         self._wait_seq = int(asr_seq)
         self._sync_deadline = now + max(0.0, sync_ms)
-        self._completion_deadline = 0.0
         return ArbiterDecision(ArbiterAction.WAIT_PARTIAL, reason="sync_partial")
 
+    def on_speech_resumed(self) -> ArbiterDecision:
+        """hold 期间检测到说话人恢复连续发言 → 撤销待切分候选，防止句中腰斩。"""
+        self.reset()
+        return ArbiterDecision(ArbiterAction.NONE, reason="speech_resumed")
 
     def on_partial(
         self,
@@ -103,10 +124,13 @@ class EndpointArbiter:
         *,
         force_src_lang: str | None = None,
         audio=None,  # noqa: ANN001
+        speech_resumed: bool = False,
     ) -> ArbiterDecision:
         self._last_text = text or ""
         if not self._candidate or self._cut_done:
             return ArbiterDecision(ArbiterAction.NONE)
+        if speech_resumed:
+            return self.on_speech_resumed()
         now = time.perf_counter() if now is None else now
         if self._wait_seq is not None and asr_seq <= self._wait_seq and now < self._sync_deadline:
             return ArbiterDecision(ArbiterAction.WAIT_PARTIAL, reason="await_newer_seq")
@@ -122,11 +146,14 @@ class EndpointArbiter:
         *,
         force_src_lang: str | None = None,
         audio=None,  # noqa: ANN001
+        speech_resumed: bool = False,
     ) -> ArbiterDecision:
         """持有候选时轮询（无新 partial）。"""
         self._last_text = text or self._last_text
         if not self._candidate or self._cut_done:
             return ArbiterDecision(ArbiterAction.NONE)
+        if speech_resumed:
+            return self.on_speech_resumed()
         now = time.perf_counter() if now is None else now
 
         # 仍在 partial-sync 窗内

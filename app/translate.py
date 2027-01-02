@@ -203,7 +203,14 @@ class Translator:
         elif on_status:
             on_status("skipped", None, "http backend")
 
-    def _translate_ct2_or_tf(self, text: str, src: str, tgt: str) -> tuple[str, str, bool]:
+    def _translate_ct2_or_tf(
+        self,
+        text: str,
+        src: str,
+        tgt: str,
+        *,
+        beam_override: int | None = None,
+    ) -> tuple[str, str, bool]:
         hit = lookup_tm(text, src)
         if hit is not None:
             return hit, hit, True
@@ -212,7 +219,10 @@ class Translator:
         elif self._init_error is not None:
             raise self._init_error
         if self.backend == "ct2":
-            raw = self._translate_ct2(text, src)
+            try:
+                raw = self._translate_ct2(text, src, beam_override=beam_override)
+            except TypeError:
+                raw = self._translate_ct2(text, src)
         else:
             raw = self._translate_transformers(text, src)
         translated = raw
@@ -247,6 +257,12 @@ class Translator:
             return []
         stable_fn = getattr(self.memory, "recent_prefix_stable", None)
         if callable(stable_fn):
+            block_size = getattr(self.memory, "max_turns", None)
+            if block_size is not None:
+                try:
+                    return stable_fn(block_size=int(block_size))
+                except TypeError:
+                    return stable_fn()
             return stable_fn()
         return self.memory.recent()
 
@@ -450,8 +466,18 @@ class Translator:
         out = mt.generate(**batch, max_new_tokens=128)
         return tok.decode(out[0], skip_special_tokens=True).strip()
 
-    def _ct2_decode_kwargs(self, text: str) -> dict:
-        """按 config 选择 CT2 beam / 防重复参数。"""
+    def _ct2_decode_kwargs(
+        self, text: str, *, beam_override: int | None = None
+    ) -> dict:
+        """按 config 选择 CT2 beam / 防重复参数（支持草稿强制 greedy）。"""
+        if beam_override is not None:
+            return {
+                "beam_size": max(1, int(beam_override)),
+                "no_repeat_ngram_size": int(getattr(config, "MT_NO_REPEAT_NGRAM", 0)),
+                "repetition_penalty": float(
+                    getattr(config, "MT_REPETITION_PENALTY", 1.0)
+                ),
+            }
         min_chars = int(getattr(config, "MT_BEAM_MIN_SRC_CHARS", 0) or 0)
         use_long = min_chars > 0 and len((text or "").strip()) >= min_chars
         if use_long:
@@ -472,12 +498,14 @@ class Translator:
             ),
         }
 
-    def _translate_ct2(self, text: str, src: str) -> str:
+    def _translate_ct2(
+        self, text: str, src: str, *, beam_override: int | None = None
+    ) -> str:
         tok = self._tok_zh_en if src == "zh" else self._tok_en_zh
         mt = self._mt_zh_en if src == "zh" else self._mt_en_zh
         ids = tok.encode(text, truncation=True, max_length=256)
         tokens = tok.convert_ids_to_tokens(ids)
-        kw = self._ct2_decode_kwargs(text)
+        kw = self._ct2_decode_kwargs(text, beam_override=beam_override)
         max_dec = max(128, min(256, int(len(tokens) * 1.8) + 16))
         try:
             results = mt.translate_batch(

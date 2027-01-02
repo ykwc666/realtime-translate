@@ -256,4 +256,16 @@ flowchart LR
     - 同一人跨会议未见片段余弦相似度 **`0.695–0.883`**（Alex 实测 **`0.8515`**），不同人跨会议余弦相似度 **`-0.09–0.32`**（与阈值 `0.52` 完全分离）；
     - 新会议中陌生人 Bob 先开口稳拿 `Peer-1`（sim=`0.11` 不抢名），Alex 后开口秒认 `Alex`（sim=`0.8515`）；9×9 跨会议矩阵 **同人召回 `9/9 (100.0%)`、异人误认 `0/72 (0.0%)`**，额外匹配耗时 **`<0.05 ms`**。
 
-> 💡 **面试加分金句**：当被问到“为什么不用最新的端到端全双工同传大模型（如 Hibiki / Qwen3-Omni）？”时，可直接回答：**“调研过端到端全双工同传，但在无独显 8 核 CPU 端侧场景下，采用 `自适应 GTCRN + TEN-VAD + Smart Turn v3.2 + 双轨专精 ASR + LocalAgreement-2 + Opus-MT/Hy-MT3 快慢双级翻译 + CAM++ 声纹分离` 的级联架构，能在 88ms 首字可见、强术语可控性、零幻觉和可解释性之间拿到当前硬件的最优帕累托前沿。”**
+### 11. 四专家全栈深度审计与 Plan 2 生产级加固（24 个核心文件零冲突并行重构）
+- **背景**：派出 4 位独立视角审查（Agent/RAG 架构、语音与端侧性能、系统可靠性并发、2027 届大厂 Agent 面试官）交叉深挖全仓库源码，系统性清除了 18+ 个隐蔽生产级 Bug 与面试可信度雷区：
+- **Agent & RAG 架构跃迁（零后台抢核 + 真 Tool-Calling 闭环）**：
+  1. **彻底消除实时主链路 ONNX 卡顿**：`ProactiveMeetingAgent.attach_bus()` 改为有界异步队列 Worker（`EventBus.publish()` 降至 **`0.07 ms/轮`**），彻底避免对话提及“上次”时在实时音频线程同步冷加载 118MB ONNX（`500–1500 ms` 卡顿）；同时在 `local_embedder.py` 禁用 `TOKENIZERS_PARALLELISM`（防止 Rust Rayon 偷开 16 线程）并关闭 ORT `allow_spinning`。
+  2. **升级全库鲁棒 Median+MAD 门禁 + 时间过滤**：`search_dense()` 直接在全库余弦分布上计算中位数与 MAD 稳健背景统计（彻底根治“6+ 条同主题历史稀释 Top-12 Z-Score”漏洞，在纯 6 条同主题 Redis 库上实现 **8/8 正例 100% 保留 + 0/11 闲聊误召回**）；修复 FTS5 双语 `uniq[:16]` 截断；新增时间窗过滤（`yesterday/last week/上周`）与温和时间衰减。
+  3. **有状态会议生命周期 + 按需多步 Tool-Calling Agent（`ask_agent`）**：补齐否定/闲聊防误报、行动项去重、口语宣布完工/取消自动闭环（`status=done/cancelled`）、2 轮指代消解、决议持久化 SQLite；并在 Web `🤖 Agent` 抽屉上线 `/api/agent/ask`（有界 `max_steps=3` 多步工具调用 ReAct 循环，组合调用 `search_meetings / query_action_items / list_decisions / get_speaker_profile`，前端可视化 `Thought → Tool Call → Observation → 引用答案` 完整轨迹，离线/在线均可跑）。
+  4. **修复术语与 Copilot 隐蔽数据损坏**：修 `GlossaryStore.apply_exact_hints()` 词边界（根治 `"said"` → `"s人工智能d"`）+ 双向 `lang="any"`；隔离 Copilot 2 分钟摘要与整场摘要的滚动缓存（防止丢掉前半场）并强制 `n_ctx=2048` 字符预算防 400 爆窗；改名严格按 `session_id` 隔离并原子重建 `turns_fts` 与 `agent._state`。
+- **端侧实时语音与长会议可靠性加固（严守全部 4 条历史红线）**：
+  1. **消除自造延迟与误截断**：修复 `EndpointArbiter` 停顿续说“断头台截断”并跳过同步 ASR 下的无效 `+100 ms` `WAIT_PARTIAL`；修复 `semantic_fast_cut` 与 `_maybe_speculate` 的 10 线程重复解码碰撞并将首次投机改为 `offline`-only（省 3 核）；流式草稿 MT 强制 `beam=1` 避免堵死正式译文；修复 `MicDenoiser(auto)` 400ms 误触发与 `SmartTurn` 0% 缓存命中（升级 4 槽双工 LRU + 帧 RMS 门限）；`mt_llm.py` 调整 `--cache-reuse 64`、保 `temperature=0.0`、`stop=["\n","\n\n"]` 与方向感知 `max_tokens`；`speaker_id.py` 剪掉前后静音并对具名声纹冻结慢速 EMA（`alpha=0.02`）。
+  2. **2 小时真实会议防死锁与本机安全**：修复 `TtsPlayer` PortAudio 回调无锁切片竞态、`_finish_persist_play` 无限死锁（加超时复位）、`espeak-ng` 并发 C 线程锁与双工 `_active_owner` 竞态；`LoopbackStream` 增加 WASAPI 断连重连与 COM 规范初始化；`SubtitleWriter._run()` 补全异常兜底、防旧态复活并节流音量条写盘；本机 HTTP 补齐 `Host` 白名单（防 DNS 重绑定）+ `Origin`/`Content-Type` 校验（防跨站 `no-cors` 语音注入）+ Windows 关闭 `allow_reuse_address`；64 位 Overlay `ctypes` 显式声明句柄类型。
+- **评测与文档去伪存真**：`eval/run_benchmark.py` 明确拆分「一键可复现自动化基准（含 28 轮对抗 Agent + 26 问/11 闲聊 RAG 门禁 + 破词防护）」与「离线真机音频实测归档」，同步对齐全仓文档数字。
+
+> 💡 **面试加分金句**：当被问到“为什么不用最新的端到端全双工同传大模型（如 Hibiki / Qwen3-Omni）？”时，可直接回答：**“调研过端到端全双工同传，但在无独显 8 核 CPU 端侧场景下，采用 `自适应 GTCRN + TEN-VAD + Smart Turn v3.2 + 双轨专精 ASR + LocalAgreement-2 + Opus-MT/Hy-MT3 快慢双级翻译 + CAM++ 声纹分离` 的级联架构，能在 58ms 快层首字、强术语可控性、零幻觉和可解释性之间拿到当前硬件的最优帕累托前沿。”**

@@ -178,7 +178,7 @@ class StreamingAsr:
     """ASR：sherpa Online Paraformer（默认）或 sherpa SenseVoice（回退）。"""
 
     def __init__(self, *, lazy_2pass: bool = False) -> None:
-        os.environ.setdefault("OMP_NUM_THREADS", str(config.ASR_THREADS))
+        os.environ.setdefault("OMP_NUM_THREADS", str(min(int(config.ASR_THREADS), 4)))
         self.backend = config.ASR_BACKEND
         if self.backend not in _SUPPORTED:
             raise ValueError(

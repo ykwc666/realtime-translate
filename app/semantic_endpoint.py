@@ -6,6 +6,7 @@
 """
 from __future__ import annotations
 
+import collections
 import functools
 import re
 import threading
@@ -284,8 +285,9 @@ class SmartTurnOnnxRunner:
         self._session: Any = None
         self._input_name: str = "input_features"
         self._load_failed = False
-        self._cache_key: tuple[Any, ...] | None = None
-        self._cache_prob: float | None = None
+        # 小型 4 槽 LRU 缓存，避免双工 mic + loopback 互相驱逐单槽缓存
+        self._cache: collections.OrderedDict[tuple[Any, ...], float] = collections.OrderedDict()
+        self._cache_maxsize: int = 4
         self.infer_count: int = 0
         self.last_ms: float = 0.0
 
@@ -326,18 +328,34 @@ class SmartTurnOnnxRunner:
         if cache_token is not None:
             key: tuple[Any, ...] = ("tok", *cache_token)
         else:
-            # 无显式停顿 token 时，截掉尾部纯静音帧再按语音有效长度哈希，避免每 100ms 静音追加导致缓存 0% 命中
-            abs_w = np.abs(wav)
-            nz = np.flatnonzero(abs_w >= 0.008)
-            speech_end = int(nz[-1]) + 1 if nz.size else wav.size
-            key = ("sp", speech_end // 1600, int(round(float(abs_w[:speech_end].max()) * 1000)) if speech_end > 0 else 0)
+            # 无显式停顿 token 时，按 20ms 帧 RMS >= 0.015（高于底噪峰值）定位有效语音末尾，
+            # 防止背景底噪毛刺随每 100ms 静音块后移导致缓存 0% 命中
+            frame_len = 320  # 20ms @ 16kHz
+            n_frames = wav.size // frame_len
+            if n_frames > 0:
+                frames = wav[: n_frames * frame_len].reshape(n_frames, frame_len)
+                frm_rms = np.sqrt(np.mean(np.square(frames), axis=1, dtype=np.float64))
+                nz = np.flatnonzero(frm_rms >= 0.015)
+                speech_end = (int(nz[-1]) + 1) * frame_len if nz.size else wav.size
+            else:
+                abs_w = np.abs(wav)
+                nz = np.flatnonzero(abs_w >= 0.015)
+                speech_end = int(nz[-1]) + 1 if nz.size else wav.size
+            peak_bucket = (
+                int(round(float(np.abs(wav[:speech_end]).max()) * 200))
+                if speech_end > 0
+                else 0
+            )
+            key = ("sp", speech_end // 1600, peak_bucket)
             # 仅保留语音结尾 + 0.25s 尾静音送入模型，避免拉长静音反复偏移 8s 窗口
             trim_end = min(wav.size, speech_end + int(0.25 * _WHISPER_SR))
             if trim_end >= int(0.35 * _WHISPER_SR):
                 wav = wav[:trim_end]
         with self._lock:
-            if self._cache_key == key and self._cache_prob is not None:
-                return self._cache_prob
+            cached = self._cache.get(key)
+            if cached is not None:
+                self._cache.move_to_end(key)
+                return cached
             sess = self._ensure_session()
             if sess is None:
                 return None
@@ -349,8 +367,10 @@ class SmartTurnOnnxRunner:
             prob = max(0.0, min(1.0, raw))
             self.last_ms = (time.perf_counter() - t0) * 1000.0
             self.infer_count += 1
-            self._cache_key = key
-            self._cache_prob = prob
+            self._cache[key] = prob
+            self._cache.move_to_end(key)
+            while len(self._cache) > self._cache_maxsize:
+                self._cache.popitem(last=False)
             return prob
 
 
@@ -411,13 +431,12 @@ class SemanticTurnDetector:
         *,
         force_src_lang: str | None = None,
         audio: np.ndarray | None = None,
+        cache_token: tuple[Any, ...] | None = None,
     ) -> TurnAssessment:
         t = (text or "").strip()
         if not t:
-            return self._maybe_fuse_audio(
-                TurnAssessment(0.5, "uncertain", self._normal, "empty"),
-                audio=audio,
-            )
+            # 空文本直接返回，不烧 Smart Turn ONNX
+            return TurnAssessment(0.5, "uncertain", self._normal, "empty")
 
         # 1) 兼容「星期」白名单未完检测（硬约束，不被声学覆盖）
         if is_weekday_incomplete(t):
@@ -436,10 +455,14 @@ class SemanticTurnDetector:
         if text_ass.state != "uncertain":
             # 文本已高置信判定（明确完整短句/终结标点或明确悬空连词）→ 0ms 返回，不烧 ONNX
             return text_ass
-        return self._maybe_fuse_audio(text_ass, audio=audio)
+        return self._maybe_fuse_audio(text_ass, audio=audio, cache_token=cache_token)
 
     def _maybe_fuse_audio(
-        self, text_ass: TurnAssessment, *, audio: np.ndarray | None
+        self,
+        text_ass: TurnAssessment,
+        *,
+        audio: np.ndarray | None,
+        cache_token: tuple[Any, ...] | None = None,
     ) -> TurnAssessment:
         if (
             audio is None
@@ -449,7 +472,7 @@ class SemanticTurnDetector:
             or not self.has_onnx_model()
         ):
             return text_ass
-        prob = self._onnx_runner.predict(audio)
+        prob = self._onnx_runner.predict(audio, cache_token=cache_token)
         if prob is None:
             return text_ass
         complete_thr = float(getattr(config, "ENDPOINT_SMART_TURN_COMPLETE_THR", 0.65))

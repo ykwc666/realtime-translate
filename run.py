@@ -211,155 +211,218 @@ def main(argv: list[str] | None = None) -> int:
         )
         return 0
 
-    harvest = None
-    if args.harvest:
-        if not args.source_desc.strip():
-            print("--harvest 需要 --source-desc", file=sys.stderr)
-            return 2
-        from app.harvest import HarvestWriter, next_harvest_path
-
-        harvest = HarvestWriter(
-            next_harvest_path(), mode=args.mode, source_desc=args.source_desc.strip()
-        )
+    if args.harvest and not args.source_desc.strip():
+        print("--harvest 需要 --source-desc", file=sys.stderr)
+        return 2
 
     # 实时模式：只允许单进程
     if args.mode in ("vad", "loopback", "duplex", "ptt"):
         from app.single_instance import acquire_run_lock
 
         if not acquire_run_lock(args.mode):
-            if harvest is not None:
-                harvest.close()
             return 3
 
-    print("[boot] 开始导入依赖 …", flush=True)
-    from app.mic_probe import MicProbe
-    from app.pipeline import TranslatePipeline
-
+    harvest = None
     session_recorder = None
-    if args.mode in ("vad", "duplex", "dualsim") and not args.no_record:
-        from app.session_record import SessionRecorder
-
-        session_recorder = SessionRecorder(
-            mode=args.mode,
-            src_lang="zh",
-            tgt_lang="en",
-        )
-
-    if args.overlay:
-        args.subtitle_serve = True
-    if args.subtitle_serve:
-        args.subtitle = True
-
-    from app import config as _cfg
-    from app.context_memory import DialogueMemory
-    from app.event_bus import EventBus
-    from app.glossary import GlossaryStore
-    from app.meeting_agent import ProactiveMeetingAgent
-    from app.meeting_copilot import MeetingCopilot
-    from app.memory_store import PersistentMemoryStore
-
-    event_bus = EventBus()
-    memory = DialogueMemory(max_turns=int(getattr(_cfg, "MT_CONTEXT_TURNS", 5)))
-    glossary_store = GlossaryStore(getattr(_cfg, "GLOSSARY_PATH", None))
-    memory_store = PersistentMemoryStore()
-    session_tag = _time.strftime("%Y%m%d-%H%M%S")
-    meeting_agent = ProactiveMeetingAgent(
-        session_id=session_tag,
-        event_bus=event_bus,
-        memory_store=memory_store,
-        glossary_store=glossary_store,
-    )
-    from app.mt_llm import create_copilot_llm_translator, create_llm_translator, is_hy_mt_model
-
+    memory_store = None
+    meeting_agent = None
     shared_llm = None
     copilot_llm = None
-    from pathlib import Path as _Path
-
-    _gguf_exists = _Path(
-        getattr(
-            _cfg,
-            "MT_LOCAL_GGUF_PATH",
-            _cfg.MODELS_DIR / "llm" / "HY-MT1.5-1.8B-Q4_K_M.gguf",
-        )
-    ).is_file()
-    _env_llm = bool(
-        __import__("os").environ.get("RT_LLM_BASE_URL")
-        or __import__("os").environ.get("OPENAI_BASE_URL")
-    )
-    if _gguf_exists or _env_llm or str(getattr(_cfg, "MT_ENGINE", "ct2")).lower() in ("llm", "hybrid"):
-        shared_llm = create_llm_translator()
-
-    _shared_name = str(
-        getattr(shared_llm, "model_path", None)
-        or getattr(getattr(shared_llm, "cfg", None), "model", "")
-        or ""
-    )
-    if shared_llm is not None and not is_hy_mt_model(_shared_name):
-        copilot_llm = shared_llm
-    else:
-        copilot_llm = create_copilot_llm_translator()
-    copilot = MeetingCopilot(
-        memory,
-        glossary_store,
-        llm_client=copilot_llm,
-        memory_store=memory_store,
-        session_id=session_tag,
-    )
     subtitle_writer = None
     subtitle_httpd = None
     pipe = None
-    if args.subtitle:
-        from app.subtitle import DEFAULT_SUBTITLE_PATH, SubtitleWriter
-
-        sp = args.subtitle_path.strip()
-        sub_path = sp if sp else str(DEFAULT_SUBTITLE_PATH)
-        subtitle_writer = SubtitleWriter(sub_path, event_bus=event_bus)
-        if args.subtitle_serve:
-            from scripts.subtitle_server import serve_in_thread
-
-            def _speak_reply(text: str, lang: str = "en") -> None:
-                import threading as _th
-
-                def _bg() -> None:
-                    if pipe is not None and pipe.tts is not None:
-                        pipe.tts.speak(text, lang, save_wav=False)
-
-                _th.Thread(target=_bg, name="copilot-speak", daemon=True).start()
-
-            subtitle_httpd, _ = serve_in_thread(
-                state_path=subtitle_writer.path,
-                subtitle_writer=subtitle_writer,
-                event_bus=event_bus,
-                glossary_store=glossary_store,
-                copilot=copilot,
-                memory=memory,
-                memory_store=memory_store,
-                agent=meeting_agent,
-                speak_cb=_speak_reply,
-                speaker_tracker_getter=lambda: getattr(pipe, "_peer_speaker_tracker", None),
-            )
-            if args.overlay:
-                from app.overlay_ui import start_overlay_in_thread
-
-                actual_port = subtitle_httpd.server_address[1]
-                start_overlay_in_thread(f"http://127.0.0.1:{actual_port}")
-
-    # vad：固定中→英，只预热 en。
-    # ptt/file/dualsim：方向按内容检测——同步预热 en，后台预载 zh，开口前等齐，
-    # 避免英文 wav 首播中文时懒加载卡 ~7s（CURSOR_PROMPT_MEASURE_PROTOCOL）。
-    # loopback：对端→中只预热 zh；duplex：双语同步预热。
-    tts_preload_bg_langs: tuple[str, ...] = ()
-    if args.mode == "loopback":
-        tts_warmup_langs: tuple[str, ...] = ("zh",)
-    elif args.mode == "duplex":
-        tts_warmup_langs = ("zh", "en")
-    elif args.mode == "vad":
-        tts_warmup_langs = ("en",)
-    else:
-        tts_warmup_langs = ("en",)
-        tts_preload_bg_langs = ("zh",)
 
     try:
+        if args.harvest:
+            from app.harvest import HarvestWriter, next_harvest_path
+
+            harvest = HarvestWriter(
+                next_harvest_path(), mode=args.mode, source_desc=args.source_desc.strip()
+            )
+
+        print("[boot] 开始导入依赖 …", flush=True)
+        from app.mic_probe import MicProbe
+        from app.pipeline import TranslatePipeline
+
+        if args.mode in ("vad", "duplex", "dualsim") and not args.no_record:
+            from app.session_record import SessionRecorder
+
+            session_recorder = SessionRecorder(
+                mode=args.mode,
+                src_lang="zh",
+                tgt_lang="en",
+            )
+
+        if args.overlay:
+            args.subtitle_serve = True
+        if args.subtitle_serve:
+            args.subtitle = True
+
+        from app import config as _cfg
+        from app.context_memory import DialogueMemory
+        from app.event_bus import EventBus
+        from app.glossary import GlossaryStore
+        from app.meeting_agent import ProactiveMeetingAgent
+        from app.meeting_copilot import MeetingCopilot
+        from app.memory_store import PersistentMemoryStore
+
+        event_bus = EventBus()
+        memory = DialogueMemory(max_turns=int(getattr(_cfg, "MT_CONTEXT_TURNS", 5)))
+        glossary_store = GlossaryStore(getattr(_cfg, "GLOSSARY_PATH", None))
+        memory_store = PersistentMemoryStore()
+        session_tag = _time.strftime("%Y%m%d-%H%M%S")
+
+        def _on_agent_state_change(snap: dict) -> None:
+            if subtitle_writer is not None:
+                acts = snap.get("action_items") or []
+                open_acts = sum(1 for a in acts if a.get("status") != "done")
+                terms = snap.get("pending_terms") or []
+                decs = snap.get("decisions") or []
+                cits = snap.get("rag_citations") or []
+                subtitle_writer.set_telemetry(
+                    agent_open_actions=open_acts,
+                    agent_pending_terms=len(terms),
+                    agent_decisions=len(decs),
+                    agent_citations=len(cits),
+                )
+
+        try:
+            meeting_agent = ProactiveMeetingAgent(
+                session_id=session_tag,
+                event_bus=event_bus,
+                memory_store=memory_store,
+                glossary_store=glossary_store,
+                on_state_change=_on_agent_state_change,
+            )
+        except TypeError:
+            meeting_agent = ProactiveMeetingAgent(
+                session_id=session_tag,
+                event_bus=event_bus,
+                memory_store=memory_store,
+                glossary_store=glossary_store,
+            )
+            if hasattr(meeting_agent, "on_state_change"):
+                meeting_agent.on_state_change = _on_agent_state_change
+
+        from app.mt_llm import create_copilot_llm_translator, create_llm_translator, is_hy_mt_model
+
+        from pathlib import Path as _Path
+
+        _gguf_exists = _Path(
+            getattr(
+                _cfg,
+                "MT_LOCAL_GGUF_PATH",
+                _cfg.MODELS_DIR / "llm" / "HY-MT1.5-1.8B-Q4_K_M.gguf",
+            )
+        ).is_file()
+        _env_llm = bool(
+            __import__("os").environ.get("RT_LLM_BASE_URL")
+            or __import__("os").environ.get("OPENAI_BASE_URL")
+        )
+        if _gguf_exists or _env_llm or str(getattr(_cfg, "MT_ENGINE", "ct2")).lower() in ("llm", "hybrid"):
+            shared_llm = create_llm_translator()
+
+        _shared_name = str(
+            getattr(shared_llm, "model_path", None)
+            or getattr(getattr(shared_llm, "cfg", None), "model", "")
+            or ""
+        )
+        if shared_llm is not None and not is_hy_mt_model(_shared_name):
+            copilot_llm = shared_llm
+        else:
+            copilot_llm = create_copilot_llm_translator()
+
+        try:
+            copilot = MeetingCopilot(
+                memory,
+                glossary_store,
+                llm_client=copilot_llm,
+                memory_store=memory_store,
+                session_id=session_tag,
+                agent=meeting_agent,
+            )
+        except TypeError:
+            copilot = MeetingCopilot(
+                memory,
+                glossary_store,
+                llm_client=copilot_llm,
+                memory_store=memory_store,
+                session_id=session_tag,
+            )
+
+        if args.subtitle:
+            from app.subtitle import DEFAULT_SUBTITLE_PATH, SubtitleWriter
+
+            sp = args.subtitle_path.strip()
+            sub_path = sp if sp else str(DEFAULT_SUBTITLE_PATH)
+            subtitle_writer = SubtitleWriter(sub_path, event_bus=event_bus)
+            if args.subtitle_serve:
+                from scripts.subtitle_server import serve_in_thread
+
+                def _speak_reply(text: str, lang: str = "en") -> None:
+                    import threading as _th
+
+                    def _bg() -> None:
+                        if pipe is None:
+                            return
+                        tts_q = getattr(pipe, "_tts_q", None)
+                        if tts_q is not None and getattr(tts_q, "enabled", False):
+                            tts_q.submit(text, lang, utt_id=-1, seq=0, version=0)
+                            return
+                        if pipe.tts is not None:
+                            mute_cb = getattr(pipe, "_active_mute_cb", None)
+                            if callable(mute_cb):
+                                try:
+                                    mute_cb(True)
+                                except Exception:  # noqa: BLE001
+                                    pass
+                            try:
+                                try:
+                                    pipe.tts.speak(text, lang, save_wav=False, owner="copilot")
+                                except TypeError:
+                                    pipe.tts.speak(text, lang, save_wav=False)
+                            finally:
+                                if callable(mute_cb):
+                                    try:
+                                        mute_cb(False)
+                                    except Exception:  # noqa: BLE001
+                                        pass
+
+                    _th.Thread(target=_bg, name="copilot-speak", daemon=True).start()
+
+                subtitle_httpd, _ = serve_in_thread(
+                    state_path=subtitle_writer.path,
+                    subtitle_writer=subtitle_writer,
+                    event_bus=event_bus,
+                    glossary_store=glossary_store,
+                    copilot=copilot,
+                    memory=memory,
+                    memory_store=memory_store,
+                    agent=meeting_agent,
+                    speak_cb=_speak_reply,
+                    speaker_tracker_getter=lambda: getattr(pipe, "_peer_speaker_tracker", None),
+                )
+                if args.overlay:
+                    from app.overlay_ui import start_overlay_in_thread
+
+                    actual_port = subtitle_httpd.server_address[1]
+                    start_overlay_in_thread(f"http://127.0.0.1:{actual_port}")
+
+        # vad：固定中→英，只预热 en。
+        # ptt/file/dualsim：方向按内容检测——同步预热 en，后台预载 zh，开口前等齐，
+        # 避免英文 wav 首播中文时懒加载卡 ~7s（CURSOR_PROMPT_MEASURE_PROTOCOL）。
+        # loopback：对端→中只预热 zh；duplex：双语同步预热。
+        tts_preload_bg_langs: tuple[str, ...] = ()
+        if args.mode == "loopback":
+            tts_warmup_langs: tuple[str, ...] = ("zh",)
+        elif args.mode == "duplex":
+            tts_warmup_langs = ("zh", "en")
+        elif args.mode == "vad":
+            tts_warmup_langs = ("en",)
+        else:
+            tts_warmup_langs = ("en",)
+            tts_preload_bg_langs = ("zh",)
+
         pipe = TranslatePipeline(
             enable_tts=not args.no_tts,
             harvest=harvest,
@@ -402,20 +465,59 @@ def main(argv: list[str] | None = None) -> int:
         return 0
     finally:
         if harvest is not None:
-            harvest.close()
+            try:
+                harvest.close()
+            except Exception:  # noqa: BLE001
+                pass
         if pipe is not None:
-            pipe.close()
+            try:
+                pipe.close()
+            except Exception:  # noqa: BLE001
+                pass
+        else:
+            if session_recorder is not None:
+                try:
+                    session_recorder.close()
+                except Exception:  # noqa: BLE001
+                    pass
+            if subtitle_writer is not None:
+                try:
+                    subtitle_writer.close()
+                except Exception:  # noqa: BLE001
+                    pass
+            if shared_llm is not None:
+                closer = getattr(shared_llm, "close", None)
+                if callable(closer):
+                    try:
+                        closer()
+                    except Exception:  # noqa: BLE001
+                        pass
         if copilot_llm is not None and copilot_llm is not shared_llm:
             closer = getattr(copilot_llm, "close", None)
             if callable(closer):
-                closer()
+                try:
+                    closer()
+                except Exception:  # noqa: BLE001
+                    pass
         if subtitle_httpd is not None:
             try:
                 subtitle_httpd.shutdown()
             except Exception:  # noqa: BLE001
                 pass
-        meeting_agent.close()
-        memory_store.close()
+            try:
+                subtitle_httpd.server_close()
+            except Exception:  # noqa: BLE001
+                pass
+        if meeting_agent is not None:
+            try:
+                meeting_agent.close()
+            except Exception:  # noqa: BLE001
+                pass
+        if memory_store is not None:
+            try:
+                memory_store.close()
+            except Exception:  # noqa: BLE001
+                pass
 
 
 if __name__ == "__main__":

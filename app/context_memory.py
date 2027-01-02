@@ -16,6 +16,7 @@ class Turn:
     tgt: str
     ts: float = field(default_factory=time.time)
     speaker: str = ""
+    turn_id: int = 0
 
     def role_label(self) -> str:
         if self.speaker:
@@ -34,6 +35,7 @@ class DialogueMemory:
         self._lock = threading.Lock()
         self._total_added = 0
         self._prefix_anchor = 0
+        self._next_turn_id = 0
 
     def add_turn(
         self,
@@ -45,24 +47,64 @@ class DialogueMemory:
         tgt: str,
         ts: float | None = None,
         speaker: str = "",
-    ) -> None:
+        turn_id: int | None = None,
+    ) -> int:
         s = (src or "").strip()
         t = (tgt or "").strip()
         if not s and not t:
-            return
+            return 0
         ch = "peer" if channel == "peer" else "me"
-        turn = Turn(
-            channel=ch,
-            src_lang=src_lang or "zh",
-            tgt_lang=tgt_lang or "en",
-            src=s,
-            tgt=t,
-            ts=time.time() if ts is None else float(ts),
-            speaker=str(speaker or "").strip(),
-        )
+        now_ts = time.time() if ts is None else float(ts)
+        spk = str(speaker or "").strip()
         with self._lock:
+            self._next_turn_id += 1
+            tid = int(turn_id) if (turn_id is not None and int(turn_id) > 0) else self._next_turn_id
+            if tid > self._next_turn_id:
+                self._next_turn_id = tid
+            turn = Turn(
+                channel=ch,
+                src_lang=src_lang or "zh",
+                tgt_lang=tgt_lang or "en",
+                src=s,
+                tgt=t,
+                ts=now_ts,
+                speaker=spk,
+                turn_id=tid,
+            )
             self._turns.append(turn)
             self._total_added += 1
+            return tid
+
+    def update_turn_tgt(self, turn_id: int, new_tgt: str) -> bool:
+        """按 turn_id 原地更新译文（例如后台 LLM 异步精修完成后回写上下文）。"""
+        tid = int(turn_id)
+        t_new = (new_tgt or "").strip()
+        if tid <= 0 or not t_new:
+            return False
+        with self._lock:
+            found = False
+            updated: list[Turn] = []
+            for t in self._turns:
+                if t.turn_id == tid:
+                    updated.append(
+                        Turn(
+                            channel=t.channel,
+                            src_lang=t.src_lang,
+                            tgt_lang=t.tgt_lang,
+                            src=t.src,
+                            tgt=t_new,
+                            ts=t.ts,
+                            speaker=t.speaker,
+                            turn_id=t.turn_id,
+                        )
+                    )
+                    found = True
+                else:
+                    updated.append(t)
+            if found:
+                self._turns.clear()
+                self._turns.extend(updated)
+            return found
 
     def recent(self, n: int | None = None) -> list[Turn]:
         k = self.max_turns if n is None else max(0, int(n))
@@ -73,12 +115,12 @@ class DialogueMemory:
 
     def recent_prefix_stable(
         self,
-        block_size: int = 8,
+        block_size: int | None = None,
         keep_after_compact: int = 2,
         max_total_chars: int = 1200,
     ) -> list[Turn]:
         """块淘汰追加式滑窗：在轮数与总字符预算内保持前缀字节完全一致，最大化 KV-Cache 命中率。"""
-        bs = max(1, int(block_size))
+        bs = max(1, int(self.max_turns if block_size is None else block_size))
         keep = max(0, min(bs, int(keep_after_compact)))
         char_cap = max(200, int(max_total_chars))
         with self._lock:
@@ -126,6 +168,7 @@ class DialogueMemory:
                             tgt=t.tgt,
                             ts=t.ts,
                             speaker=new,
+                            turn_id=t.turn_id,
                         )
                     )
                     changed += 1

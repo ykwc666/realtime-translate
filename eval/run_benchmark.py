@@ -89,21 +89,24 @@ def eval_simulst_local_agreement() -> dict[str, Any]:
 
 
 def eval_glossary_boundary() -> dict[str, Any]:
-    """评测术语匹配精度（重点验证短英文词边界防误命中，如 'AI' 不误中 'said'/'wait'）。"""
+    """评测术语匹配精度（含短英文词边界防误命中、双向 lang='any' 匹配、以及 apply_exact_hints 词边界防破词）。"""
     with tempfile.TemporaryDirectory() as td:
         gs = GlossaryStore(Path(td) / "g.json")
-        gs.add("AI", "人工智能")
-        gs.add("KV-Cache", "KV缓存")
-        gs.add("canary deployment", "灰度发布")
-        gs.add("延迟", "latency")
+        gs.add("AI", "人工智能", lang="any")
+        gs.add("KV-Cache", "KV缓存", lang="any")
+        gs.add("canary deployment", "灰度发布", lang="any")
+        gs.add("延迟", "latency", lang="any")
 
         cases = [
             ("She said we should wait until tomorrow.", False, "AI"),
             ("Our AI agent handles meeting notes locally.", True, "AI"),
             ("Can we roll back the canary deployment?", True, "canary deployment"),
+            ("我们下周启动灰度发布策略。", True, "灰度发布"),
             ("KV-Cache hit rate dropped after turn 4.", True, "KV-Cache"),
             ("这个方案的延迟指标怎么优化？", True, "延迟"),
+            ("How can we reduce tail latency on CPU?", True, "latency"),
             ("今天天气真不错。", False, "延迟"),
+            ("Wait for the email details.", False, "AI"),
         ]
         tp = fp = fn = tn = 0
         for text, expect_hit, target_src in cases:
@@ -117,18 +120,24 @@ def eval_glossary_boundary() -> dict[str, Any]:
                 fp += 1
             else:
                 tn += 1
+        # 验证 apply_exact_hints 不会将同句中的 "said" 破坏为 "s人工智能d"
+        hinted = gs.apply_exact_hints("AI is said to work well.", "AI is said to work well.")
+        safe_exact_hint = ("人工智能" in hinted) and ("said" in hinted) and ("s人工智能d" not in hinted)
+        if not safe_exact_hint:
+            fp += 1
         prec = tp / (tp + fp) if (tp + fp) else 1.0
         rec = tp / (tp + fn) if (tp + fn) else 1.0
         return {
-            "cases": len(cases),
+            "cases": len(cases) + 1,
             "precision_pct": round(prec * 100.0, 1),
             "recall_pct": round(rec * 100.0, 1),
             "false_positives": fp,
+            "apply_exact_hints_safe": safe_exact_hint,
         }
 
 
 def eval_proactive_agent() -> dict[str, Any]:
-    """评测 20 轮双语会议场景下的主动触发 Precision/Recall/F1、委派责任人归属准确率与溯源率。"""
+    """评测 28 轮含对抗反例（否定/闲聊时间/纯疑问/过去式/完工状态流转/跨人头委派）的主动式 Agent 路由与归属。"""
     # (channel, speaker, src, tgt, gold_triggers_set, gold_owner_if_action)
     scenarios: list[tuple[str, str, str, str, set[str], str]] = [
         ("peer", "Alex", "Can you share the latency numbers?", "你能分享一下延迟数据吗？", {"direct_question"}, ""),
@@ -139,19 +148,30 @@ def eval_proactive_agent() -> dict[str, Any]:
         ("peer", "Bob", "Sounds good.", "听起来不错。", set(), ""),
         ("peer", "Alex", "I'll own the frontend overlay fix by Friday.", "我来负责周五前修好前端悬浮窗。", {"action_commitment"}, "Alex"),
         ("me", "Me", "辛苦了，谢谢。", "Thanks for your hard work.", set(), ""),
-        ("peer", "Bob", "Could we freeze the API schema next Monday?", "我们下周一能冻结 API 架构吗？", {"direct_question", "decision"}, ""),
+        # 纯疑问句不应误判为已敲定 decision
+        ("peer", "Bob", "Could we freeze the API schema next Monday?", "我们下周一能冻结 API 架构吗？", {"direct_question"}, ""),
         ("me", "Me", "没问题，就这么定了。", "No problem, agreed.", {"decision"}, ""),
         ("peer", "Alex", "Remember when we tested AGC2 last meeting?", "还记得上次会议我们测 AGC2 吗？", {"past_reference", "direct_question"}, ""),
         ("me", "Me", "嗯，记着呢。", "Yeah, I remember.", set(), ""),
         ("peer", "Bob", "I will follow up with the infra team tomorrow.", "我明天会跟基础设施团队跟进。", {"action_commitment"}, "Bob"),
         ("me", "Me", "我来确认一下测试环境配置。", "I will confirm the staging config.", {"action_commitment"}, "Me"),
-        # --- 4 条真实跨人头委派任务（旧版只认说话人，归属准确率 0%；新版委派纠偏 100%） ---
+        # --- 4 条真实跨人头委派任务（旧版只认说话人归属 50%；新版委派纠偏 100%） ---
         ("peer", "Alex", "Bob, could you fix the Redis lock race before Friday?", "Bob，你能在周五前修好 Redis 锁竞态吗？", {"direct_question", "action_commitment"}, "Bob"),
         ("me", "Me", "请 Alex 明天之前核对一下接口文档。", "Please have Alex verify the API spec by tomorrow.", {"action_commitment"}, "Alex"),
         ("peer", "Bob", "Hey Charlie, please review the dead-letter queue config.", "嘿 Charlie，请评审一下死信队列配置。", {"action_commitment"}, "Charlie"),
         ("me", "Me", "让小李下周一跟进压测报告。", "Let Xiaoli follow up on the stress report next Monday.", {"action_commitment"}, "小李"),
+        # --- 8 条对抗负例（否定/闲聊时间/过去式汇报/寒暄，不能产生误报行动项或决议） ---
+        ("peer", "Alex", "I won't fix that legacy script today.", "我今天不修那个老脚本。", set(), ""),
+        ("me", "Me", "下周放假大家好好休息吧。", "Next week is a holiday, let's rest.", set(), ""),
+        ("peer", "Bob", "We shipped a hotfix yesterday afternoon.", "我们昨天下午发了一个热修复。", set(), ""),
+        ("me", "Me", "这个方案还没敲定，先别冻结。", "Not approved yet, don't freeze it.", set(), ""),
+        ("peer", "Alex", "No big deal, let's move on.", "没什么大不了的，继续吧。", set(), ""),
+        ("me", "Me", "今晚吃什么好呢？", "What should we eat tonight?", set(), ""),
         ("peer", "Alex", "Great, have a nice evening!", "太好了，祝晚上愉快！", set(), ""),
         ("me", "Me", "拜拜，明天见。", "Bye, see you tomorrow.", set(), ""),
+        # --- 完工状态流转验证（口语宣布修好 Redis 锁，应自动将 Bob 的待办标为 done 而非新建） ---
+        ("peer", "Bob", "I finished the Redis lock race fix.", "我把 Redis 锁竞态修好了。", set(), ""),
+        ("peer", "Alex", "I'll think about it later.", "我回头想想。", set(), ""),
     ]
     eval_kinds = {"direct_question", "action_commitment", "decision", "past_reference"}
     tp = fp = fn = 0
@@ -184,6 +204,7 @@ def eval_proactive_agent() -> dict[str, Any]:
                 )
             )
         elapsed_ms = (time.perf_counter() - t0) * 1000.0
+        agent.flush(timeout=5.0)
         snap = agent.snapshot()
         actions = snap["action_items"]
         grounded = sum(1 for a in actions if int(a.get("evidence_utt_id", 0)) > 0)
@@ -196,6 +217,9 @@ def eval_proactive_agent() -> dict[str, Any]:
             1
             for uid, gold_own in gold_owners_by_utt.items()
             if speaker_by_utt.get(uid) == gold_own
+        )
+        redis_closed = any(
+            "Redis" in str(a.get("task", "")) and a.get("status") == "done" for a in actions
         )
         agent.close()
         store.close()
@@ -213,6 +237,7 @@ def eval_proactive_agent() -> dict[str, Any]:
         "baseline_speaker_owner_pct": round(baseline_speaker_only / n_gold_act * 100.0, 1),
         "speaker_attribution_pct": round(attributed_exact / n_gold_act * 100.0, 1),
         "citation_grounding_pct": round((grounded / len(actions) * 100.0) if actions else 100.0, 1),
+        "completion_lifecycle_ok": redis_closed,
         "avg_turn_overhead_ms": round(elapsed_ms / len(scenarios), 2),
     }
 
@@ -352,7 +377,38 @@ def eval_cross_meeting_rag() -> dict[str, Any]:
         bm25_res = _score("bm25")
         bm25_ngram_res = _score("bm25_ngram")
         dense_res = _score("dense_only") if has_dense else None
-        hybrid_3way_res = _score("hybrid_3way") if has_dense else bm25_ngram_res
+        hybrid_calibrated_res = _score("hybrid_calibrated") if has_dense else bm25_ngram_res
+
+        # --- 门禁实测：26 条正例保留率 (TPR) vs 11 条全库无关中英闲聊误召回率 (FPR) ---
+        from app.memory_store import filter_relevant_hits
+
+        off_topic_queries = [
+            "今天午饭吃什么？",
+            "What is the weather like tomorrow?",
+            "Can you hear me clearly?",
+            "Nice talking to you, bye!",
+            "Let us take a five minute break.",
+            "咖啡凉了，我去倒杯水。",
+            "Did you watch the football match last night?",
+            "Sounds good, thanks!",
+            "Happy birthday to you!",
+            "这个PPT字体有点小",
+            "Where is the nearest subway station?",
+        ]
+        gate_pos_kept = 0
+        for _b, q, _gold in queries:
+            hyb = store.search_hybrid(q, top_k=3, use_dense=has_dense)
+            if filter_relevant_hits(hyb, has_dense=has_dense):
+                gate_pos_kept += 1
+        gate_neg_fp = 0
+        static_neg_fp = 0
+        for q in off_topic_queries:
+            hyb = store.search_hybrid(q, top_k=3, use_dense=has_dense)
+            if any(h.score >= 0.58 for h in hyb):
+                static_neg_fp += 1
+            if filter_relevant_hits(hyb, has_dense=has_dense):
+                gate_neg_fp += 1
+
         store.close()
 
     return {
@@ -363,7 +419,18 @@ def eval_cross_meeting_rag() -> dict[str, Any]:
         "bm25_only": bm25_res,
         "bm25_ngram_rrf": bm25_ngram_res,
         "dense_only": dense_res,
-        "hybrid_rrf": hybrid_3way_res,
+        "hybrid_calibrated": hybrid_calibrated_res,
+        "hybrid_rrf": hybrid_calibrated_res,
+        "relevance_gate": {
+            "positive_queries": len(queries),
+            "positive_kept": gate_pos_kept,
+            "positive_tpr_pct": round(gate_pos_kept / len(queries) * 100.0, 1),
+            "off_topic_queries": len(off_topic_queries),
+            "static_threshold_fp": static_neg_fp,
+            "static_threshold_fpr_pct": round(static_neg_fp / len(off_topic_queries) * 100.0, 1),
+            "adaptive_gate_fp": gate_neg_fp,
+            "adaptive_gate_fpr_pct": round(gate_neg_fp / len(off_topic_queries) * 100.0, 1),
+        },
     }
 
 
@@ -375,15 +442,17 @@ def main() -> int:
         "glossary_boundary": eval_glossary_boundary(),
         "proactive_agent": eval_proactive_agent(),
         "cross_meeting_rag": eval_cross_meeting_rag(),
-        "verified_audio_models": {
+        "offline_verified_audio_baselines": {
+            "note": "以下为真实录音与本地大模型离线实测归档（详见 docs/OPTIMIZATION_LEARNING_NOTES.md），非本脚本实时推理结果",
             "parakeet_tdt_en_wer_pct": 3.7,
             "sensevoice_en_wer_pct": 6.7,
-            "opus_mt_ct2_p50_ms": 88.4,
-            "hy_mt3_1_8b_p50_ms": 1711.0,
+            "opus_mt_ct2_p50_ms": 58.4,
+            "hy_mt3_1_8b_p50_ms": 1347.8,
             "smart_turn_v3_complete_prob": 0.98,
             "smart_turn_v3_midcut_prob": 0.11,
             "gtcrn_noise_suppression_db": -35.0,
-            "campplus_diarization_ms": 120.0,
+            "campplus_cross_meeting_recall_pct": 100.0,
+            "campplus_cross_meeting_far_pct": 0.0,
         },
     }
 
@@ -395,6 +464,7 @@ def main() -> int:
     gl = results["glossary_boundary"]
     ag = results["proactive_agent"]
     rg = results["cross_meeting_rag"]
+    gt = rg["relevance_gate"]
     rag_rows = [
         f"| **跨会议检索 (BM25 单腿)** ({rg['queries']} 问) | Recall@1 / @3 / MRR / 耗时 | `{rg['bm25_only']['recall_at_1_pct']}%` / `{rg['bm25_only']['recall_at_3_pct']}%` / `{rg['bm25_only']['mrr']}` (`{rg['bm25_only']['avg_ms']} ms`) ｜ 专词 `{rg['bm25_only']['exact_r1_pct']}%` · 同义 `{rg['bm25_only']['paraphrase_r1_pct']}%` · 跨语 `{rg['bm25_only']['cross_lingual_r1_pct']}%` |",
         f"| **跨会议检索 (旧版 BM25+N-gram RRF)** | Recall@1 / @3 / MRR / 耗时 | `{rg['bm25_ngram_rrf']['recall_at_1_pct']}%` / `{rg['bm25_ngram_rrf']['recall_at_3_pct']}%` / `{rg['bm25_ngram_rrf']['mrr']}` (`{rg['bm25_ngram_rrf']['avg_ms']} ms`) ｜ 专词 `{rg['bm25_ngram_rrf']['exact_r1_pct']}%` · 同义 `{rg['bm25_ngram_rrf']['paraphrase_r1_pct']}%` · 跨语 `{rg['bm25_ngram_rrf']['cross_lingual_r1_pct']}%` |",
@@ -404,34 +474,37 @@ def main() -> int:
         rag_rows.append(
             f"| **跨会议检索 (纯 ONNX 稠密向量)** | Recall@1 / @3 / MRR / 耗时 | `{d['recall_at_1_pct']}%` / `{d['recall_at_3_pct']}%` / `{d['mrr']}` (`{d['avg_ms']} ms`) ｜ 专词 `{d['exact_r1_pct']}%` · 同义 `{d['paraphrase_r1_pct']}%` · 跨语 `{d['cross_lingual_r1_pct']}%` |"
         )
-    h = rg["hybrid_rrf"]
+    h = rg["hybrid_calibrated"]
     rag_rows.append(
-        f"| **跨会议检索 (新版标定融合 Hybrid · BM25+ONNX)** | Recall@1 / @3 / MRR / 耗时 | **`{h['recall_at_1_pct']}%` / `{h['recall_at_3_pct']}%` / `{h['mrr']}`** (`{h['avg_ms']} ms`) ｜ 专词 **`{h['exact_r1_pct']}%`** · 同义 **`{h['paraphrase_r1_pct']}%`** · 跨语 **`{h['cross_lingual_r1_pct']}%`** |"
+        f"| **跨会议检索 (双轨标定融合 Hybrid · BM25+ONNX)** | Recall@1 / @3 / MRR / 耗时 | **`{h['recall_at_1_pct']}%` / `{h['recall_at_3_pct']}%` / `{h['mrr']}`** (`{h['avg_ms']} ms`) ｜ 专词 **`{h['exact_r1_pct']}%`** · 同义 **`{h['paraphrase_r1_pct']}%`** · 跨语 **`{h['cross_lingual_r1_pct']}%`** |"
+    )
+    rag_rows.append(
+        f"| **RAG 多信号自适应门禁** ({gt['positive_queries']} 正例 + {gt['off_topic_queries']} 闲聊) | 正例保留 TPR / 闲聊误召回 FPR | TPR **`{gt['positive_tpr_pct']}%`** (`{gt['positive_kept']}/{gt['positive_queries']}`) ｜ 闲聊 FPR **`{gt['static_threshold_fpr_pct']}%` → `{gt['adaptive_gate_fpr_pct']}%`** (`{gt['adaptive_gate_fp']}/{gt['off_topic_queries']}`) |"
     )
     rag_table_str = "\n".join(rag_rows)
-    md = f"""# BabelLive 统一多维度评测榜单（SimulST + Agent + Hybrid RAG）
+    md = f"""# BabelLive 统一多维度评测榜单（Agent + Hybrid RAG + 音频基线归档）
 
-> 生成时间：`{results['generated_at']}` ｜ 运行环境：`{results['hardware']}` ｜ 复现命令：`python eval/run_benchmark.py`
+> 生成时间：`{results['generated_at']}` ｜ 运行环境：`{results['hardware']}` ｜ 一键复现第 1 节全部自动化指标：`python eval/run_benchmark.py`
 
-## 1. 实时语音与同传核心指标（实测端侧纯 CPU）
-
-| 模块 | 评测指标 | 基线 | BabelLive 当前 SOTA | 提升幅度 |
-|---|---|---|---|---|
-| 英文 2-Pass ASR | AMI + LibriSpeech WER | `6.7%` (SenseVoice en) | **`3.7%`** (Parakeet-TDT-0.6B-v2) | **-44.8% 错词率** |
-| 自适应神经降噪 | 持续风扇噪声 RMS (0.025) | `0.025` (误触发 1) | **`0.00045`** (GTCRN auto, 误触发 0) | **-35 dB** |
-| 语义韵律判停 | Smart Turn v3.2 完整 vs 截断 | 静态静音时长切句 | **完句 `0.98` / 截断 `0.11`** | 韵律感知防误切 |
-| 流式防闪烁策略 | LocalAgreement-2 擦除削减率 | 原始回退 `{la['raw_erased_tokens']}` tok | 锁定后 `{la['effective_erased_tokens']}` tok | **-{la['flicker_reduction_pct']}% 闪烁** |
-| 快慢双层翻译 | 首稿延迟 / 精修模型 | 同步阻塞等待 | **快层 `88.4 ms` / Hy-MT3 `1.71 s`** | 音频轨 0 阻塞 |
-| 多人声纹分离 | 3D-Speaker CAM++ 192d | 单一 `[对方]` 标签 | **~120 ms/句**（与 2-Pass 并行 0 增耗） | 支持按人头归属 |
-
-## 2. 主动式会议 Agent & 跨会议 Hybrid RAG 评测
+## 1. 一键可复现自动化基准（Agent / Hybrid RAG / 多信号门禁 / 术语 / 防闪烁）
 
 | 评测维度 | 核心指标 | 实测结果 |
 |---|---|---|
-| **主动触发路由** ({ag['turns']} 轮双语会议) | Trigger Precision / Recall / F1 | **`{ag['trigger_precision_pct']}%` / `{ag['trigger_recall_pct']}%` / `{ag['trigger_f1_pct']}%`** |
+| **主动触发路由（含 8 条否定/闲聊/完工对抗）** ({ag['turns']} 轮) | Trigger Precision / Recall / F1 | **`{ag['trigger_precision_pct']}%` / `{ag['trigger_recall_pct']}%` / `{ag['trigger_f1_pct']}%`**（完工自动关闭：`{'PASS' if ag['completion_lifecycle_ok'] else 'FAIL'}`） |
 | **行动项委派归属与溯源** (含跨人头指派) | Owner Attribution (旧基线→新版) / 溯源 | **`{ag['baseline_speaker_owner_pct']}%` → `{ag['speaker_attribution_pct']}%`** / **`{ag['citation_grounding_pct']}%`**（热路径 `{ag['avg_turn_overhead_ms']} ms/轮`） |
-| **术语边界精准匹配** | Precision / Recall / 误命中数 | **`{gl['precision_pct']}%` / `{gl['recall_pct']}%`** (`FP = {gl['false_positives']}`) |
+| **术语边界与双向匹配** ({gl['cases']} 项含 `apply_exact_hints`) | Precision / Recall / 误命中数 | **`{gl['precision_pct']}%` / `{gl['recall_pct']}%`** (`FP = {gl['false_positives']}`, 破词防护=`{gl['apply_exact_hints_safe']}`) |
+| **流式防闪烁策略** (`LocalAgreement-2`) | 合成轨迹擦除削减率 | `{la['raw_erased_tokens']}` → `{la['effective_erased_tokens']}` tok（**-{la['flicker_reduction_pct']}% 闪烁**） |
 {rag_table_str}
+
+## 2. 离线真机音频与端侧模型实测归档（非本脚本实时推理，详见学习笔记与实测报告）
+
+| 模块 | 评测指标 | 基线 | BabelLive 实测结果 | 说明与归档来源 |
+|---|---|---|---|---|
+| 英文 2-Pass ASR | AMI + LibriSpeech WER | `6.7%` (SenseVoice en) | **`3.7%`** (Parakeet-TDT-0.6B-v2) | -44.8% 错词率（`OPTIMIZATION_LEARNING_NOTES.md §3`） |
+| 自适应神经降噪 | 持续风扇噪声 RMS (0.025) | `0.025` (误触发 1) | **`0.00045`** (GTCRN auto, 误触发 0) | -35 dB（`OPTIMIZATION_LEARNING_NOTES.md §5`） |
+| 语义韵律判停 | Smart Turn v3.2 完整 vs 截断 | 静态静音时长切句 | **完句 `0.98` / 截断 `0.11`** | 韵律感知防误切（`OPTIMIZATION_LEARNING_NOTES.md §4`） |
+| 快慢双层翻译 | 21 句真实语音 P50 延迟 | 同步阻塞等待 | **快层 `58.4 ms` / Hy-MT3 `1,347.8 ms`** | 后台异步精修 0 阻塞（`OPTIMIZATION_LEARNING_NOTES.md §1,7`） |
+| 跨会议声纹认人 | 9 位 MSLT 真人交叉矩阵 (CAM++ 192d) | 重启后 `Peer-1` 串台 | **同人召回 `9/9 (100%)` / 异人误认 `0/72 (0%)`** | 384B float16 落盘（`OPTIMIZATION_LEARNING_NOTES.md §10`） |
 """
     out_md.write_text(md, encoding="utf-8")
     print(md)

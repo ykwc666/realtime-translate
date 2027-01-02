@@ -10,11 +10,14 @@
 """
 from __future__ import annotations
 
+import os
 import threading
 from pathlib import Path
 from typing import Sequence
 
 import numpy as np
+
+os.environ.setdefault("TOKENIZERS_PARALLELISM", "false")
 
 from . import config
 
@@ -55,6 +58,7 @@ class LocalOnnxEmbedder:
                 f"need {DEFAULT_EMBED_MODEL_FILE} and {DEFAULT_EMBED_TOKENIZER_FILE}"
             )
 
+        os.environ.setdefault("TOKENIZERS_PARALLELISM", "false")
         import onnxruntime as ort
         from tokenizers import Tokenizer
 
@@ -75,6 +79,7 @@ class LocalOnnxEmbedder:
         so.intra_op_num_threads = max(1, int(num_threads))
         so.inter_op_num_threads = 1
         so.graph_optimization_level = ort.GraphOptimizationLevel.ORT_ENABLE_ALL
+        so.add_session_config_entry("session.intra_op.allow_spinning", "0")
         self._session = ort.InferenceSession(
             str(self.model_path),
             sess_options=so,
@@ -140,15 +145,18 @@ def has_default_embedder_files(model_dir: Path | str = DEFAULT_EMBED_DIR) -> boo
 def get_default_embedder() -> LocalOnnxEmbedder | None:
     """进程级懒加载单例：若本地已下载 ONNX Embedding 模型则返回实例，否则返回 None。"""
     global _DEFAULT_EMBEDDER, _DEFAULT_CHECKED
-    if _DEFAULT_CHECKED:
+    if _DEFAULT_EMBEDDER is not None:
         return _DEFAULT_EMBEDDER
-    with _DEFAULT_LOCK:
-        if _DEFAULT_CHECKED:
-            return _DEFAULT_EMBEDDER
+    if not has_default_embedder_files():
         _DEFAULT_CHECKED = True
+        return None
+    with _DEFAULT_LOCK:
+        if _DEFAULT_EMBEDDER is not None:
+            return _DEFAULT_EMBEDDER
         if not has_default_embedder_files():
-            _DEFAULT_EMBEDDER = None
+            _DEFAULT_CHECKED = True
             return None
+        _DEFAULT_CHECKED = True
         try:
             _DEFAULT_EMBEDDER = LocalOnnxEmbedder(DEFAULT_EMBED_DIR, num_threads=2)
         except Exception:  # noqa: BLE001

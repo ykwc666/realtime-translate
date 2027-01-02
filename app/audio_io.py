@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import queue
+import sys
 import threading
 from collections.abc import Iterator
 
@@ -11,17 +12,63 @@ import soundfile as sf
 from . import config
 
 
+def _com_init_for_thread() -> bool:
+    """为当前工作线程初始化 COM（WASAPI / soundcard 必需）；返回是否需要匹配 CoUninitialize。"""
+    if sys.platform != "win32":
+        return False
+    try:
+        import ctypes
+
+        ole32 = ctypes.windll.ole32
+        ole32.CoInitializeEx.argtypes = [ctypes.c_void_p, ctypes.c_uint32]
+        ole32.CoInitializeEx.restype = ctypes.c_long
+        hr = int(ole32.CoInitializeEx(None, 0x0))  # COINIT_MULTITHREADED
+        # 仅 S_OK(0) / S_FALSE(1) 递增了 COM 引用计数，需匹配 CoUninitialize；
+        # RPC_E_CHANGED_MODE(-2147417850) 等错误码严禁调用 CoUninitialize。
+        return hr in (0, 1)
+    except Exception:  # noqa: BLE001
+        return False
+
+
+def _com_uninit_for_thread(should_uninit: bool) -> None:
+    if not should_uninit or sys.platform != "win32":
+        return
+    try:
+        import ctypes
+
+        ctypes.windll.ole32.CoUninitialize()
+    except Exception:  # noqa: BLE001
+        pass
+
+
+def _put_stop_sentinel(q: queue.Queue[np.ndarray | None]) -> None:
+    """确保停止哨兵 None 绝不因队列满而被丢弃（满时先丢弃 1 帧陈旧音频）。"""
+    for _ in range(4):
+        try:
+            q.put_nowait(None)
+            return
+        except queue.Full:
+            try:
+                q.get_nowait()
+            except queue.Empty:
+                pass
+
+
 def list_loopback_devices() -> list[str]:
     """WASAPI 环回采集端点名称（需 `soundcard` 包）。"""
     try:
         import soundcard as sc
     except ImportError:
         return []
-    out: list[str] = []
-    for m in sc.all_microphones(include_loopback=True):
-        if getattr(m, "isloopback", False):
-            out.append(m.name)
-    return out
+    com_ok = _com_init_for_thread()
+    try:
+        out: list[str] = []
+        for m in sc.all_microphones(include_loopback=True):
+            if getattr(m, "isloopback", False):
+                out.append(m.name)
+        return out
+    finally:
+        _com_uninit_for_thread(com_ok)
 
 
 def list_output_devices() -> list[tuple[int, str, int]]:
@@ -54,12 +101,17 @@ def resolve_output_device(name_substr: str | None = None) -> int | None:
 
 def load_wav(path: str, target_sr: int = config.SAMPLE_RATE) -> np.ndarray:
     data, sr = sf.read(path, dtype="float32", always_2d=False)
+    data = np.asarray(data, dtype=np.float32)
     if data.ndim > 1:
         data = data.mean(axis=1)
-    if sr != target_sr:
+    if data.size == 0:
+        return np.zeros(0, dtype=np.float32)
+    if sr != target_sr and sr > 0:
         # 线性重采样；原型足够
         duration = len(data) / float(sr)
         n = int(duration * target_sr)
+        if n <= 0:
+            return np.zeros(0, dtype=np.float32)
         x_old = np.linspace(0.0, 1.0, num=len(data), endpoint=False)
         x_new = np.linspace(0.0, 1.0, num=n, endpoint=False)
         data = np.interp(x_new, x_old, data).astype(np.float32)
@@ -114,10 +166,7 @@ class MicStream:
             self._stream.stop()
             self._stream.close()
             self._stream = None
-        try:
-            self._q.put_nowait(None)
-        except queue.Full:
-            pass
+        _put_stop_sentinel(self._q)
 
     def mute(self, muted: bool = True) -> None:
         if muted:
@@ -128,14 +177,17 @@ class MicStream:
             self._muted.clear()
 
     def drain(self) -> int:
-        """清空已排队 mic 块（TTS 后调用，避免积压误判为语音）。"""
+        """清空已排队 mic 块（TTS 后调用，避免积压误判为语音）；保留停止哨兵 None。"""
         n = 0
         while True:
             try:
-                self._q.get_nowait()
-                n += 1
+                item = self._q.get_nowait()
             except queue.Empty:
                 break
+            if item is None:
+                _put_stop_sentinel(self._q)
+                break
+            n += 1
         return n
 
     def chunks(self) -> Iterator[np.ndarray]:
@@ -202,70 +254,68 @@ class LoopbackStream:
         self._thread.start()
 
     @staticmethod
-    def _co_initialize() -> None:
+    def _co_initialize() -> bool:
         """工作线程上的 WASAPI/soundcard 需 COM 初始化（否则 0x800401f0）。"""
-        try:
-            import pythoncom  # type: ignore
-
-            pythoncom.CoInitialize()
-            return
-        except Exception:
-            pass
-        try:
-            import ctypes
-
-            ctypes.windll.ole32.CoInitializeEx(None, 0x0)  # COINIT_MULTITHREADED
-        except Exception:
-            pass
+        return _com_init_for_thread()
 
     def _run(self) -> None:
-        self._co_initialize()
+        com_ok = self._co_initialize()
         frames = self.block_size
+        max_retries = 5
+        retries = 0
+        logged_err = False
         try:
-            with self._mic.recorder(
-                samplerate=self.sample_rate, channels=1, blocksize=frames
-            ) as rec:
-                while not self._stop.is_set():
-                    data = rec.record(numframes=frames)
-                    if self._muted.is_set():
-                        continue
-                    mono = np.asarray(data, dtype=np.float32).reshape(-1)
-                    if mono.size == 0:
-                        continue
+            while not self._stop.is_set():
+                try:
+                    with self._mic.recorder(
+                        samplerate=self.sample_rate, channels=1, blocksize=frames
+                    ) as rec:
+                        retries = 0
+                        logged_err = False
+                        while not self._stop.is_set():
+                            data = rec.record(numframes=frames)
+                            if self._muted.is_set():
+                                continue
+                            mono = np.asarray(data, dtype=np.float32).reshape(-1)
+                            if mono.size == 0:
+                                continue
+                            try:
+                                self._q.put_nowait(mono.copy())
+                            except queue.Full:
+                                try:
+                                    self._q.get_nowait()
+                                except queue.Empty:
+                                    pass
+                                try:
+                                    self._q.put_nowait(mono.copy())
+                                except queue.Full:
+                                    pass
+                except Exception as exc:  # noqa: BLE001
+                    if self._stop.is_set():
+                        break
+                    retries += 1
+                    if not logged_err:
+                        print(f"[loopback error] {exc} (retrying up to {max_retries}x)")
+                        logged_err = True
+                    if retries > max_retries:
+                        print(f"[loopback error] gave up after {max_retries} retries: {exc}")
+                        break
+                    if self._stop.wait(timeout=1.0):
+                        break
                     try:
-                        self._q.put_nowait(mono.copy())
-                    except queue.Full:
-                        try:
-                            self._q.get_nowait()
-                        except queue.Empty:
-                            pass
-                        try:
-                            self._q.put_nowait(mono.copy())
-                        except queue.Full:
-                            pass
-        except Exception as exc:  # noqa: BLE001
-            print(f"[loopback error] {exc}")
+                        self._mic = self._resolve_mic()
+                    except Exception:  # noqa: BLE001
+                        pass
         finally:
-            try:
-                self._q.put_nowait(None)
-            except queue.Full:
-                pass
-            try:
-                import ctypes
-
-                ctypes.windll.ole32.CoUninitialize()
-            except Exception:
-                pass
+            _put_stop_sentinel(self._q)
+            _com_uninit_for_thread(com_ok)
 
     def stop(self) -> None:
         self._stop.set()
         if self._thread is not None:
             self._thread.join(timeout=2.0)
             self._thread = None
-        try:
-            self._q.put_nowait(None)
-        except queue.Full:
-            pass
+        _put_stop_sentinel(self._q)
 
     def mute(self, muted: bool = True) -> None:
         if muted:
@@ -278,10 +328,13 @@ class LoopbackStream:
         n = 0
         while True:
             try:
-                self._q.get_nowait()
-                n += 1
+                item = self._q.get_nowait()
             except queue.Empty:
                 break
+            if item is None:
+                _put_stop_sentinel(self._q)
+                break
+            n += 1
         return n
 
     def chunks(self) -> Iterator[np.ndarray]:

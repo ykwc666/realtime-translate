@@ -31,8 +31,16 @@ def _tokenize_for_agreement(text: str, tgt_lang: str = "en") -> list[str]:
     return _TOKEN_EN_RE.findall(s)
 
 
-def _norm_tok(tok: str) -> str:
-    return tok.strip().lower()
+_TERM_PUNCT_STRIP = ".?!。？！"
+
+
+def _norm_tok(tok: str, *, is_last: bool = False) -> str:
+    s = tok.strip().lower()
+    if is_last:
+        stripped = s.rstrip(_TERM_PUNCT_STRIP)
+        if stripped:
+            return stripped
+    return s
 
 
 def _lcp_len(seqs: list[list[str]]) -> int:
@@ -41,8 +49,10 @@ def _lcp_len(seqs: list[list[str]]) -> int:
     min_len = min(len(s) for s in seqs)
     k = 0
     while k < min_len:
-        ref = _norm_tok(seqs[0][k])
-        if all(_norm_tok(s[k]) == ref for s in seqs[1:]):
+        ref = _norm_tok(seqs[0][k], is_last=(k == len(seqs[0]) - 1))
+        if all(
+            _norm_tok(s[k], is_last=(k == len(s) - 1)) == ref for s in seqs[1:]
+        ):
             k += 1
         else:
             break
@@ -132,13 +142,22 @@ class LocalAgreementPolicy:
 
         # 当收集满 N 次假设时，计算 N 路最长公共前缀并单调推进已锁定前缀
         if len(self._history) >= self.n:
-            lcp = _lcp_len(list(self._history))
+            hist_list = list(self._history)
+            lcp = _lcp_len(hist_list)
             if lcp > len(self._committed_tokens):
+                # 若最新假设在 lcp 处恰为带句末标点的末 token，而历史中存在不带句末标点的继续假设，
+                # 优先取无尾标点形式作为锁定前缀，防止 Opus-MT 临时句号被锁进句中
+                cand = list(toks[:lcp])
+                if lcp == len(toks) and any(len(h) > lcp for h in hist_list):
+                    for h in reversed(hist_list):
+                        if len(h) > lcp:
+                            cand = list(h[:lcp])
+                            break
                 # 确保新锁定前缀与旧已锁定前缀兼容（单调不回退）
                 if not self._committed_tokens or _lcp_len(
-                    [self._committed_tokens, toks[:lcp]]
+                    [self._committed_tokens, cand]
                 ) == len(self._committed_tokens):
-                    self._committed_tokens = list(toks[:lcp])
+                    self._committed_tokens = cand
                     self.committed_updates += 1
 
         # 构造防闪烁展示：锁定前缀不动 + 提取最新假设中位于锁定前缀之后的未定尾部
@@ -151,14 +170,36 @@ class LocalAgreementPolicy:
             if prefix_match == c_len:
                 provisional_tokens = list(toks[c_len:])
             else:
-                # 发生了已锁前缀内抖动：尝试按最后 1–2 个锁定 token 在新假设中重对齐，否则取长度差尾部
+                # 发生了已锁前缀内抖动：尝试按最后 1–2 个锁定 token 在新假设中重对齐
                 tail_start = min(len(toks), c_len)
-                last_anchor = _norm_tok(self._committed_tokens[-1])
+                anchor_found = False
+                last_anchor = _norm_tok(self._committed_tokens[-1], is_last=True)
                 for idx in range(max(0, c_len - 2), min(len(toks), c_len + 3)):
-                    if _norm_tok(toks[idx]) == last_anchor:
+                    if _norm_tok(toks[idx], is_last=(idx == len(toks) - 1)) == last_anchor:
                         tail_start = idx + 1
+                        anchor_found = True
                         break
-                provisional_tokens = list(toks[tail_start:])
+                if not anchor_found and c_len >= 2:
+                    prev_anchor = _norm_tok(self._committed_tokens[-2])
+                    for idx in range(max(0, c_len - 3), min(len(toks), c_len + 2)):
+                        if _norm_tok(toks[idx]) == prev_anchor:
+                            tail_start = min(len(toks), idx + 2)
+                            anchor_found = True
+                            break
+                if anchor_found:
+                    provisional_tokens = list(toks[tail_start:])
+                else:
+                    # 守卫大幅改写：若新假设与已锁前缀重合度过低，不硬拼不兼容尾部以免出现拼接乱句
+                    committed_set = {_norm_tok(t, is_last=True) for t in self._committed_tokens}
+                    prefix_set = {
+                        _norm_tok(t, is_last=(i == len(toks) - 1))
+                        for i, t in enumerate(toks[: min(len(toks), c_len + 2)])
+                    }
+                    overlap = len(committed_set & prefix_set) / float(max(1, len(committed_set)))
+                    if overlap >= 0.4:
+                        provisional_tokens = list(toks[tail_start:])
+                    else:
+                        provisional_tokens = []
             display_tokens = list(self._committed_tokens) + provisional_tokens
 
         if self._last_display_tokens:
@@ -261,9 +302,19 @@ class StreamingDraftTranslator:
                 return c[3], c[4], c[5]
         return None
 
-    def offer(self, text: str, *, src_lang: str = "zh", utt_id: int = 0) -> bool:
+    def offer(
+        self,
+        text: str,
+        *,
+        src_lang: str = "zh",
+        utt_id: int = 0,
+        trailing_silence_sec: float | None = None,
+    ) -> bool:
         """非阻塞提交 partial；符合防抖与增量门槛时返回 True 并异步翻译。"""
         if not bool(getattr(config, "STREAM_DRAFT_MT_ENABLED", True)):
+            return False
+        # 已有明显停顿（即将触发投机/收句）时不再提交临时草稿，避免与 Final CT2 抢锁/队头阻塞
+        if trailing_silence_sec is not None and float(trailing_silence_sec) >= 0.08:
             return False
         s = (text or "").strip()
         if len(s) < self.min_chars:
@@ -309,10 +360,15 @@ class StreamingDraftTranslator:
                 continue
             try:
                 tgt_lang = "en" if src_lang == "zh" else "zh"
-                # 只做极速草稿，不污染对话记忆
+                # 只做极速 greedy (beam=1) 草稿，不污染对话记忆、不队头阻塞 Final CT2
                 draft_fn = getattr(self.translator, "_translate_ct2_or_tf", None)
                 if callable(draft_fn):
-                    draft_text, draft_raw, draft_tm = draft_fn(src, src_lang, tgt_lang)
+                    try:
+                        draft_text, draft_raw, draft_tm = draft_fn(
+                            src, src_lang, tgt_lang, beam_override=1
+                        )
+                    except TypeError:
+                        draft_text, draft_raw, draft_tm = draft_fn(src, src_lang, tgt_lang)
                 else:
                     res = self.translator.translate(src, src_lang=src_lang)
                     draft_text = getattr(res, "text", "") or ""

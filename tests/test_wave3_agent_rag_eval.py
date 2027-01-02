@@ -531,3 +531,104 @@ def test_rag_multi_signal_gate_blocks_off_topic_chitchat(tmp_path: Path) -> None
         assert "June 15" in res_ok["rag_citations"][0]["src"]
     finally:
         store.close()
+
+
+def test_plan2_glossary_agent_lifecycle_ask_agent_and_security(tmp_path: Path) -> None:
+    """回归覆盖 Plan 2 关键修复：术语边界防破词、改名限 session 防脏库、否定/完工状态机、ask_agent 与本机防 CSRF。"""
+    import urllib.error
+
+    # 1) 术语 apply_exact_hints 词边界 + lang=any 双向匹配
+    gs = GlossaryStore(tmp_path / "g2.json")
+    gs.add("AI", "人工智能", lang="any")
+    gs.add("canary deployment", "灰度发布", lang="any")
+    out = gs.apply_exact_hints("AI is said to work well.", "AI is said to work well.")
+    assert "人工智能" in out and "said" in out and "s人工智能d" not in out
+    rev_hits = gs.match_relevant("我们明天上线灰度发布方案")
+    assert any(h["src"] == "灰度发布" and h["tgt"] == "canary deployment" for h in rev_hits)
+
+    # 2) 改名按 session_id 隔离，绝不污染历史会议里的匿名 Peer-1
+    store = PersistentMemoryStore(tmp_path / "scoped.db")
+    bus = EventBus()
+    try:
+        store.add_turn(
+            session_id="2026-12-01",
+            utt_id=1,
+            channel="peer",
+            speaker="Peer-1",
+            src="Old meeting speaker said hello.",
+            tgt="旧会议说话人打招呼。",
+        )
+        store.add_turn(
+            session_id="2026-12-31",
+            utt_id=1,
+            channel="peer",
+            speaker="Peer-1",
+            src="Current meeting Alex owns the Redis lock fix.",
+            tgt="当前会议 Alex 负责修 Redis 锁。",
+        )
+        store.rename_speaker("Peer-1", "Alex", session_id="2026-12-31")
+        old_hits = store.search_hybrid("Old meeting speaker", top_k=2, use_dense=False)
+        assert old_hits and old_hits[0].speaker == "Peer-1"
+        new_hits = store.search_hybrid("Alex Redis lock", top_k=2, use_dense=False)
+        assert new_hits and new_hits[0].speaker == "Alex"
+
+        # 3) Agent 否定/闲聊防误报 + 完工自动关闭行动项 + ask_agent 多步工具调用轨迹
+        agent = ProactiveMeetingAgent(
+            session_id="2026-12-31",
+            event_bus=bus,
+            memory_store=store,
+            glossary_store=gs,
+        )
+        # 否定与闲聊不应生成行动项或决议
+        bus.publish(FinalEvent(channel="peer", src="I won't fix that today.", tgt="我今天不修那个。", src_lang="en", tgt_lang="zh", utt_id=10, speaker="Alex"))
+        bus.publish(FinalEvent(channel="me", src="下周放假我们休息吧。", tgt="Next week is a holiday.", src_lang="zh", tgt_lang="en", utt_id=11, speaker="Me"))
+        assert agent.snapshot()["action_items"] == []
+
+        # 正常委派 + 完工自动关闭
+        bus.publish(FinalEvent(channel="peer", src="Bob, could you fix the Redis lock race before Friday?", tgt="Bob，周五前修一下 Redis 锁竞态？", src_lang="en", tgt_lang="zh", utt_id=12, speaker="Alex"))
+        snap1 = agent.snapshot()
+        assert len(snap1["action_items"]) == 1 and snap1["action_items"][0]["owner"] == "Bob"
+        assert snap1["action_items"][0]["status"] == "open"
+
+        bus.publish(FinalEvent(channel="peer", src="I finished the Redis lock race fix.", tgt="我把 Redis 锁竞态修好了。", src_lang="en", tgt_lang="zh", utt_id=13, speaker="Bob"))
+        snap2 = agent.snapshot()
+        assert len(snap2["action_items"]) == 1 and snap2["action_items"][0]["status"] == "done"
+
+        # Deliberative Tool-Calling ask_agent + HTTP /api/agent/ask + CSRF Origin 防护
+        httpd, _ = serve_in_thread(
+            host="127.0.0.1",
+            port=0,
+            state_path=tmp_path / "sec.json",
+            memory_store=store,
+            agent=agent,
+        )
+        port = httpd.server_address[1]
+        try:
+            req_ask = urllib.request.Request(
+                f"http://127.0.0.1:{port}/api/agent/ask",
+                method="POST",
+                data=json.dumps({"question": "What action items does Bob have?"}).encode("utf-8"),
+                headers={"Content-Type": "application/json"},
+            )
+            with _LOCAL.open(req_ask, timeout=5.0) as resp:
+                asked = json.loads(resp.read().decode("utf-8"))
+            assert asked["answer"] and len(asked["trace"]) >= 1
+
+            # 跨站恶意 Origin 必须返回 403
+            req_csrf = urllib.request.Request(
+                f"http://127.0.0.1:{port}/api/copilot/speak",
+                method="POST",
+                data=json.dumps({"text": "pwned", "lang": "en"}).encode("utf-8"),
+                headers={"Origin": "https://evil.example.com", "Content-Type": "text/plain"},
+            )
+            try:
+                _LOCAL.open(req_csrf, timeout=3.0)
+                raise AssertionError("Cross-origin POST should be rejected with 403")
+            except urllib.error.HTTPError as exc:
+                assert exc.code == 403
+        finally:
+            httpd.shutdown()
+            httpd.server_close()
+        agent.close()
+    finally:
+        store.close()

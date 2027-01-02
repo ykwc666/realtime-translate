@@ -26,10 +26,70 @@ _STOP_WORDS = frozenset(
         "can", "all", "one", "two", "just", "like", "also", "very", "much", "more",
         "how", "yes", "yeah", "okay", "sure", "well", "good", "great", "right",
         "hello", "thanks", "thank", "please", "today", "tomorrow", "yesterday",
+        # Weekdays & months
+        "monday", "tuesday", "wednesday", "thursday", "friday", "saturday", "sunday",
+        "january", "february", "march", "april", "may", "june", "july", "august",
+        "september", "october", "november", "december",
+        "mon", "tue", "wed", "thu", "fri", "sat", "sun",
+        "jan", "feb", "mar", "apr", "jun", "jul", "aug", "sep", "sept", "oct", "nov", "dec",
+        # Common sentence-initial words / discourse markers
+        "sounds", "remember", "actually", "basically", "honestly", "anyway", "however",
+        "meanwhile", "moreover", "furthermore", "regarding", "maybe", "perhaps",
+        "probably", "definitely", "certainly", "exactly", "already", "still", "since",
+        "while", "after", "before", "during", "because", "although", "though", "unless",
+        "until", "these", "those", "here", "first", "second", "third", "next", "last",
+        "final", "finally", "sorry", "excuse", "awesome", "perfect", "cool", "nice",
+        "fine", "true", "false", "agree", "agreed", "got", "hey", "guys", "folks",
+        "everyone", "team", "morning", "afternoon", "evening", "night", "let", "lets",
+        "check", "look", "see", "need", "want", "think", "know", "make", "take", "give",
     }
 )
+_CJK_CHAR_RE = re.compile(r"[\u4e00-\u9fff]")
+_ANAPHORA_RE = re.compile(r"(\b(?:that|it|this|those|these|them)\b|那个|这个|这事|这件事|那件事)", re.I)
+_HYPHEN_TECH_RE = re.compile(r"\b[A-Za-z][A-Za-z0-9]*(?:-[A-Za-z0-9]+)+\b")
 _ACRONYM_RE = re.compile(r"\b[A-Z][A-Z0-9]{1,7}\b")
-_CAMEL_OR_PROPER_RE = re.compile(r"\b(?:[A-Z][a-z]+[A-Z][A-Za-z0-9]*|[A-Z][a-z]{3,})\b")
+_CAMEL_RE = re.compile(r"\b[A-Z][a-z]+[A-Z][A-Za-z0-9]*\b")
+_TITLE_WORD_RE = re.compile(r"\b[A-Z][a-z]{2,}\b")
+_SENT_START_PREFIX_RE = re.compile(r"(?:^|[.!?。！？\n\r;；:：]\s*|[\"'(（【\[]\s*)$")
+
+
+def _prefer_english(src: str, tgt: str) -> str:
+    """优先选择英文文本（当 src 含中文且 tgt 为英文时取 tgt）。"""
+    s = (src or "").strip()
+    t = (tgt or "").strip()
+    if not s:
+        return t
+    if not t:
+        return s
+    s_cjk = len(_CJK_CHAR_RE.findall(s))
+    t_cjk = len(_CJK_CHAR_RE.findall(t))
+    if s_cjk > 0 and t_cjk < s_cjk:
+        return t
+    return s
+
+
+def _budget_transcript(text: str, max_chars: int = 2800) -> str:
+    """严控 n_ctx=2048 字符预算：超长时保留头 40% + 尾 60%，避免长会触发 HTTP 400 或超时。"""
+    s = (text or "").strip()
+    cap = max(400, int(max_chars))
+    if len(s) <= cap:
+        return s
+    marker = "\n... [earlier middle omitted for context budget] ...\n"
+    avail = max(200, cap - len(marker))
+    head_budget = int(avail * 0.40)
+    tail_budget = avail - head_budget
+
+    head = s[:head_budget]
+    nl_h = head.rfind("\n")
+    if nl_h >= head_budget // 2:
+        head = head[:nl_h]
+
+    tail = s[-tail_budget:]
+    nl_t = tail.find("\n")
+    if 0 <= nl_t <= tail_budget // 2:
+        tail = tail[nl_t + 1 :]
+
+    return f"{head.rstrip()}{marker}{tail.lstrip()}"
 
 
 def _extract_json_block(text: str) -> dict[str, Any] | None:
@@ -140,20 +200,68 @@ def extract_candidate_terms(
     known_keys: set[str] | None = None,
     max_items: int = 20,
 ) -> list[dict[str, Any]]:
-    """从双语文本中抽取高频未收录专词/缩写，供术语飞轮审核合入。"""
+    """从双语文本中抽取高频未收录专词/缩写/技术复合词，过滤句首普通词与星期/月份。"""
     known = {k.lower() for k in (known_keys or set())}
     counts: collections.Counter[str] = collections.Counter()
+    title_counts: collections.Counter[str] = collections.Counter()
+    title_mid_sentence: set[str] = set()
+
     for t in texts:
         if not t:
             continue
-        for tok in _ACRONYM_RE.findall(t):
+        covered_spans: list[tuple[int, int]] = []
+
+        # 1) 连字符/版本技术词（如 KV-Cache, Parakeet-TDT, e5-small, Llama-3；要求含大写或数字）
+        for m in _HYPHEN_TECH_RE.finditer(t):
+            tok = m.group(0)
             if tok.lower() in known or tok.lower() in _STOP_WORDS:
                 continue
-            counts[tok] += 2  # 缩写权重略高
-        for tok in _CAMEL_OR_PROPER_RE.findall(t):
+            if not any(ch.isupper() or ch.isdigit() for ch in tok):
+                continue
+            counts[tok] += 2
+            covered_spans.append(m.span())
+
+        def _is_covered(span: tuple[int, int]) -> bool:
+            s0, e0 = span
+            return any(cs <= s0 and e0 <= ce for cs, ce in covered_spans)
+
+        # 2) 全大写缩写（如 QPS, SLA, AVX2, API）
+        for m in _ACRONYM_RE.finditer(t):
+            if _is_covered(m.span()):
+                continue
+            tok = m.group(0)
             if tok.lower() in known or tok.lower() in _STOP_WORDS:
                 continue
-            counts[tok] += 1
+            counts[tok] += 2
+            covered_spans.append(m.span())
+
+        # 3) 驼峰专词（如 OpenAI, PyTorch, SenseVoice, FastAPI）
+        for m in _CAMEL_RE.finditer(t):
+            if _is_covered(m.span()):
+                continue
+            tok = m.group(0)
+            if tok.lower() in known or tok.lower() in _STOP_WORDS:
+                continue
+            counts[tok] += 2
+            covered_spans.append(m.span())
+
+        # 4) 首字母大写专有名词（忽略仅在句首位置 0 出现一次的普通词；保留句中专词或出现 >=2 次）
+        for m in _TITLE_WORD_RE.finditer(t):
+            if _is_covered(m.span()):
+                continue
+            tok = m.group(0)
+            if tok.lower() in known or tok.lower() in _STOP_WORDS:
+                continue
+            prefix = t[: m.start()]
+            at_sentence_start = (m.start() == 0) or bool(_SENT_START_PREFIX_RE.search(prefix))
+            title_counts[tok] += 1
+            if not at_sentence_start:
+                title_mid_sentence.add(tok)
+
+    for tok, cnt in title_counts.items():
+        if tok in title_mid_sentence or cnt >= 2:
+            counts[tok] += cnt
+
     out: list[dict[str, Any]] = []
     for term, score in counts.most_common(max_items):
         if score < 1:
@@ -179,8 +287,8 @@ class MeetingCopilot:
         # 可选跨会议 SQLite+ONNX Hybrid RAG 记忆库，用于回复建议自动引用历史决议/数据
         self.memory_store = memory_store
         self.session_id = session_id
-        self._rolling_summary: str = ""
-        self._rolling_last_ts: float = 0.0
+        # 按作用域隔离滚动摘要缓存（"short" vs "full"），防止短窗口摘要污染全会纪要
+        self._rolling_cache: dict[str, tuple[str, float]] = {}
 
     def _call_chat_structured(
         self,
@@ -226,10 +334,46 @@ class MeetingCopilot:
         )
         return not is_hy_mt_model(name)
 
-    def summarize_recent(self, window_sec: float = 120.0) -> dict[str, Any]:
-        turns = self.memory.since(window_sec=window_sec)
-        if not turns:
-            turns = self.memory.recent(10)
+    @staticmethod
+    def _coerce_extra_turns(extra_turns: list[dict[str, Any]]) -> list[Turn]:
+        out: list[Turn] = []
+        for idx, item in enumerate(extra_turns):
+            if isinstance(item, Turn):
+                out.append(item)
+                continue
+            if not isinstance(item, dict):
+                continue
+            src = str(item.get("src") or item.get("text") or "").strip()
+            tgt = str(item.get("tgt") or "").strip()
+            if not src and not tgt:
+                continue
+            ch = "peer" if str(item.get("channel") or "").lower() == "peer" else "me"
+            out.append(
+                Turn(
+                    channel=ch,
+                    src_lang=str(item.get("src_lang") or "zh"),
+                    tgt_lang=str(item.get("tgt_lang") or "en"),
+                    src=src,
+                    tgt=tgt,
+                    ts=float(item.get("ts") or (idx + 1)),
+                    speaker=str(item.get("speaker") or "").strip(),
+                )
+            )
+        return out
+
+    def summarize_recent(
+        self,
+        window_sec: float = 120.0,
+        *,
+        extra_turns: list[dict[str, Any]] | None = None,
+    ) -> dict[str, Any]:
+        scope = "full" if (extra_turns is not None or float(window_sec) > 600.0) else "short"
+        if extra_turns:
+            turns = self._coerce_extra_turns(extra_turns)
+        else:
+            turns = self.memory.since(window_sec=window_sec)
+            if not turns:
+                turns = self.memory.recent(10)
         if not turns:
             return {
                 "summary": "最近暂无可总结的对话内容。",
@@ -238,18 +382,20 @@ class MeetingCopilot:
                 "used_llm": False,
             }
         if self._can_use_llm_for_copilot():
+            prev_summary, prev_ts = self._rolling_cache.get(scope, ("", 0.0))
             delta_turns = (
-                [t for t in turns if t.ts > self._rolling_last_ts]
-                if self._rolling_summary and self._rolling_last_ts > 0
+                [t for t in turns if t.ts > prev_ts]
+                if prev_summary and prev_ts > 0.0
                 else turns
             )
-            if self._rolling_summary and delta_turns:
-                user_body = (
-                    f"已有摘要：{self._rolling_summary}\n\n新增对话：\n"
+            if prev_summary and delta_turns:
+                raw_body = (
+                    f"已有摘要：{prev_summary}\n\n新增对话：\n"
                     f"{_turns_to_monolingual(delta_turns, 'zh')}"
                 )
             else:
-                user_body = _turns_to_monolingual(turns, "zh")
+                raw_body = _turns_to_monolingual(turns, "zh")
+            user_body = _budget_transcript(raw_body, max_chars=2800)
             messages = [
                 {
                     "role": "system",
@@ -267,8 +413,7 @@ class MeetingCopilot:
                 parsed = _extract_json_block(raw)
                 if parsed and parsed.get("summary"):
                     summ_txt = str(parsed.get("summary") or "")
-                    self._rolling_summary = summ_txt
-                    self._rolling_last_ts = max(t.ts for t in turns)
+                    self._rolling_cache[scope] = (summ_txt, max(t.ts for t in turns))
                     return {
                         "summary": summ_txt,
                         "key_points": [str(x) for x in (parsed.get("key_points") or [])][:6],
@@ -326,26 +471,70 @@ class MeetingCopilot:
             )
         return out
 
-    def suggest_replies(self, n: int = 3) -> dict[str, Any]:
+    def suggest_replies(self, n: int = 3, *, agent: Any = None) -> dict[str, Any]:
         turns = self.memory.recent(8)
         peer_turns = [t for t in turns if t.channel == "peer"]
         last_turn = peer_turns[-1] if peer_turns else (turns[-1] if turns else None)
         last_peer = last_turn.src if last_turn is not None else ""
-        rag_query = (
-            f"{last_turn.src} {last_turn.tgt}".strip() if last_turn is not None else ""
-        )
+
+        # 当最后一句较短或含指代词时，拼接上一轮上下文共同构造 RAG 检索词
+        rag_query = ""
+        if last_turn is not None:
+            last_text = f"{last_turn.src} {last_turn.tgt}".strip()
+            need_prev = len(last_turn.src) < 45 or bool(_ANAPHORA_RE.search(last_text))
+            prev_turn: Turn | None = None
+            if need_prev and len(turns) >= 2:
+                for idx in range(len(turns) - 1, -1, -1):
+                    if turns[idx] is last_turn and idx > 0:
+                        prev_turn = turns[idx - 1]
+                        break
+            if prev_turn is not None:
+                rag_query = f"{prev_turn.src} {prev_turn.tgt} {last_text}".strip()
+            else:
+                rag_query = last_text
+
         rag_citations = self._retrieve_cross_meeting_context(rag_query, top_k=2)
 
         if self._can_use_llm_for_copilot() and turns:
-            user_body = _turns_to_monolingual(turns, "en")
+            sections: list[str] = []
             if rag_citations:
                 facts = "\n".join(
-                    f"{c['citation']} {c['src'] or c['tgt']}" for c in rag_citations
+                    f"{c['citation']} {_prefer_english(c.get('src', ''), c.get('tgt', ''))}"
+                    for c in rag_citations
                 )
-                user_body = (
+                sections.append(
                     "Past meeting facts (ground replies in exact numbers/decisions if relevant):\n"
-                    f"{facts}\n\nRecent conversation:\n{user_body}"
+                    f"{facts}"
                 )
+
+            # 注入命中的术语表，保持专词翻译与英文回复口径一致
+            if self.glossary is not None:
+                recent_blob = " ".join(f"{t.src} {t.tgt}" for t in turns[-4:])
+                gloss_hits = self.glossary.match_relevant(recent_blob, max_items=6)
+                if gloss_hits:
+                    g_lines = "\n".join(f"- {h['src']} => {h['tgt']}" for h in gloss_hits)
+                    sections.append(f"Glossary terms:\n{g_lines}")
+
+            # 若传入主动式 Agent，注入当前活跃决策与待办事项
+            if agent is not None and hasattr(agent, "snapshot"):
+                try:
+                    snap = agent.snapshot()
+                    decs = (snap.get("decisions") or [])[:3]
+                    acts = [a for a in (snap.get("action_items") or []) if a.get("status", "open") == "open"][:3]
+                    state_lines: list[str] = []
+                    for d in decs:
+                        state_lines.append(f"- Decision ({d.get('owner', '')}): {d.get('summary', '')}")
+                    for a in acts:
+                        dl = f" [by {a['deadline']}]" if a.get("deadline") else ""
+                        state_lines.append(f"- Action ({a.get('owner', '')}): {a.get('task', '')}{dl}")
+                    if state_lines:
+                        sections.append("Active meeting decisions & actions:\n" + "\n".join(state_lines))
+                except Exception:  # noqa: BLE001
+                    pass
+
+            conv_en = _turns_to_monolingual(turns, "en")
+            sections.append(f"Recent conversation:\n{conv_en}")
+            user_body = _budget_transcript("\n\n".join(sections), max_chars=2400)
             messages = [
                 {
                     "role": "system",
@@ -375,11 +564,11 @@ class MeetingCopilot:
             except LlmError as exc:
                 print(f"[copilot] replies LLM fallback: {exc}")
 
-        # 离线实用回退模板（命中跨会议记忆时直接带出真实历史依据）
+        # 离线实用回退模板（命中跨会议记忆时直接带出真实历史依据，优先英文）
         ctx_snip = f' regarding "{last_peer[:48]}"' if last_peer else ""
         if rag_citations:
             top_fact = rag_citations[0]
-            fact_text = (top_fact.get("src") or top_fact.get("tgt") or "")[:90]
+            fact_text = _prefer_english(top_fact.get("src", ""), top_fact.get("tgt", ""))[:90]
             tech_reply = f"Per our previous note {top_fact['citation']}: {fact_text}"
         else:
             tech_reply = "Let's check the metrics and edge cases first, then confirm the rollout timeline."
@@ -427,12 +616,13 @@ class MeetingCopilot:
         exec_summary = f"共记录 {len(segments)} 条双语片段。"
         used_llm = False
         if self._can_use_llm_for_copilot() and zh_lines:
+            budgeted = _budget_transcript("\n".join(zh_lines), max_chars=2800)
             messages = [
                 {
                     "role": "system",
                     "content": "请根据中文会议记录生成结构化纪要（摘要/决策/待办），严格返回 JSON。",
                 },
-                {"role": "user", "content": "\n".join(zh_lines[-80:])},
+                {"role": "user", "content": budgeted},
             ]
             try:
                 raw = self._call_chat_structured(

@@ -1,4 +1,6 @@
-# BabelLive 真实在线语音端到端实测报告
+# BabelLive 真实在线语音端到端实测报告（历史阶段归档基线）
+
+> **归档说明**：本文记录 2026-12-30 阶段（当时默认精修模型为 `HY-MT1.5-1.8B`、尚未引入 `Parakeet-TDT-0.6B` / `Hy-MT3-1.8B` / 主动式 Agent / INT8 ONNX Hybrid RAG）的 21 条公开真实语音端到端基线排错全过程。最新全栈架构与评测数据请参见 [`BENCHMARK_SCOREBOARD.md`](BENCHMARK_SCOREBOARD.md) 与 [`OPTIMIZATION_LEARNING_NOTES.md`](OPTIMIZATION_LEARNING_NOTES.md)。
 
 测试日期：2026-12-30  
 测试硬件：AMD Ryzen 7 4800H（8C/16T，AVX2，无独显，100% 纯本地 CPU）  

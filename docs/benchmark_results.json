@@ -1,5 +1,5 @@
 {
-  "generated_at": "2027-01-02 10:32:40",
+  "generated_at": "2027-01-02 14:41:15",
   "hardware": "AMD Ryzen 7 4800H (8C/16T, AVX2, Pure CPU, No GPU)",
   "simulst_local_agreement": {
     "trajectories": 4,
@@ -9,50 +9,61 @@
     "committed_locks": 4
   },
   "glossary_boundary": {
-    "cases": 6,
+    "cases": 10,
     "precision_pct": 100.0,
     "recall_pct": 100.0,
-    "false_positives": 0
+    "false_positives": 0,
+    "apply_exact_hints_safe": true
   },
   "proactive_agent": {
-    "turns": 20,
-    "trigger_precision_pct": 94.7,
+    "turns": 28,
+    "trigger_precision_pct": 89.5,
     "trigger_recall_pct": 100.0,
-    "trigger_f1_pct": 97.3,
+    "trigger_f1_pct": 94.4,
     "actions_extracted": 9,
     "baseline_speaker_owner_pct": 50.0,
     "speaker_attribution_pct": 100.0,
     "citation_grounding_pct": 100.0,
-    "avg_turn_overhead_ms": 2.77
+    "completion_lifecycle_ok": true,
+    "avg_turn_overhead_ms": 0.07
   },
   "cross_meeting_rag": {
     "corpus_turns": 26,
     "queries": 26,
     "dense_model": "Xenova/multilingual-e5-small (INT8 ONNX, 384d, float16 BLOB in SQLite)",
-    "embed_index_avg_ms": 18.09,
+    "embed_index_avg_ms": 20.5,
     "bm25_only": {
-      "recall_at_1_pct": 69.2,
-      "recall_at_3_pct": 76.9,
-      "mrr": 0.724,
-      "avg_ms": 0.44,
+      "recall_at_1_pct": 76.9,
+      "recall_at_3_pct": 92.3,
+      "mrr": 0.827,
+      "avg_ms": 0.6,
       "exact_r1_pct": 100.0,
-      "paraphrase_r1_pct": 25.0,
+      "paraphrase_r1_pct": 50.0,
       "cross_lingual_r1_pct": 75.0
     },
     "bm25_ngram_rrf": {
-      "recall_at_1_pct": 69.2,
-      "recall_at_3_pct": 76.9,
-      "mrr": 0.731,
-      "avg_ms": 2.33,
+      "recall_at_1_pct": 73.1,
+      "recall_at_3_pct": 92.3,
+      "mrr": 0.814,
+      "avg_ms": 2.47,
       "exact_r1_pct": 100.0,
-      "paraphrase_r1_pct": 25.0,
+      "paraphrase_r1_pct": 37.5,
       "cross_lingual_r1_pct": 75.0
     },
     "dense_only": {
       "recall_at_1_pct": 92.3,
       "recall_at_3_pct": 100.0,
       "mrr": 0.955,
-      "avg_ms": 6.55,
+      "avg_ms": 8.19,
+      "exact_r1_pct": 100.0,
+      "paraphrase_r1_pct": 87.5,
+      "cross_lingual_r1_pct": 87.5
+    },
+    "hybrid_calibrated": {
+      "recall_at_1_pct": 92.3,
+      "recall_at_3_pct": 100.0,
+      "mrr": 0.955,
+      "avg_ms": 8.96,
       "exact_r1_pct": 100.0,
       "paraphrase_r1_pct": 87.5,
       "cross_lingual_r1_pct": 87.5
@@ -61,20 +72,32 @@
       "recall_at_1_pct": 92.3,
       "recall_at_3_pct": 100.0,
       "mrr": 0.955,
-      "avg_ms": 7.09,
+      "avg_ms": 8.96,
       "exact_r1_pct": 100.0,
       "paraphrase_r1_pct": 87.5,
       "cross_lingual_r1_pct": 87.5
+    },
+    "relevance_gate": {
+      "positive_queries": 26,
+      "positive_kept": 26,
+      "positive_tpr_pct": 100.0,
+      "off_topic_queries": 11,
+      "static_threshold_fp": 11,
+      "static_threshold_fpr_pct": 100.0,
+      "adaptive_gate_fp": 1,
+      "adaptive_gate_fpr_pct": 9.1
     }
   },
-  "verified_audio_models": {
+  "offline_verified_audio_baselines": {
+    "note": "以下为真实录音与本地大模型离线实测归档（详见 docs/OPTIMIZATION_LEARNING_NOTES.md），非本脚本实时推理结果",
     "parakeet_tdt_en_wer_pct": 3.7,
     "sensevoice_en_wer_pct": 6.7,
-    "opus_mt_ct2_p50_ms": 88.4,
-    "hy_mt3_1_8b_p50_ms": 1711.0,
+    "opus_mt_ct2_p50_ms": 58.4,
+    "hy_mt3_1_8b_p50_ms": 1347.8,
     "smart_turn_v3_complete_prob": 0.98,
     "smart_turn_v3_midcut_prob": 0.11,
     "gtcrn_noise_suppression_db": -35.0,
-    "campplus_diarization_ms": 120.0
+    "campplus_cross_meeting_recall_pct": 100.0,
+    "campplus_cross_meeting_far_pct": 0.0
   }
 }

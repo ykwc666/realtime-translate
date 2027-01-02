@@ -389,6 +389,7 @@ class DualTrackEngine:
         self._last_final_provisional = False
         self._holding_cut = False
         self._hold_t0 = 0.0
+        self._hold_speech_sec = 0.0
         self._asr_loop = False
         self._loop_hits = 0
         self._cut_ready: SpeechSegment | None = None
@@ -534,6 +535,7 @@ class DualTrackEngine:
         if not keep_hold:
             self._holding_cut = False
             self._hold_t0 = 0.0
+            self._hold_speech_sec = 0.0
             self.arbiter.reset()
         else:
             self._hold_t0 = hold_t0 or time.perf_counter()
@@ -619,7 +621,15 @@ class DualTrackEngine:
         ).lower()
         if is_restart and rearm_mode == "off":
             return
-        use_offline = bool(is_restart and rearm_mode == "offline")
+        # 真流式 live stream 已有增量解码状态时，首枪也走 offline-only（省去从 0 重跑 Paraformer oneshot 的 3 核开销）
+        has_live_stream = bool(
+            getattr(self.asr, "is_true_streaming", False)
+            and (
+                getattr(self._asr_state, "stream", None) is not None
+                or int(getattr(self._asr_state, "decoded_samples", 0) or 0) > 0
+            )
+        )
+        use_offline = bool(rearm_mode == "offline" and (is_restart or has_live_stream))
         snap = self.buf.copy()
         self._spec_starts_utt = starts_before + 1
         self.spec_counters["starts"] = int(self.spec_counters.get("starts", 0)) + 1
@@ -697,6 +707,14 @@ class DualTrackEngine:
     def _take_speculate(self, audio: np.ndarray):
         job = self._spec
         self._spec = None
+        if (
+            job is not None
+            and int(job.get("token", -1)) == self._utt_id
+            and int(job.get("n", -1)) == int(audio.size)
+            and not job["done"].is_set()
+        ):
+            # 同长度投机刚刚启动：等它算完而不是 skip_headstart 丢弃再重起 5 线程双解码
+            job["done"].wait(timeout=1.5)
         res, obs_on, obs_off = resolve_spec_job(
             job=job,
             utt_id=self._utt_id,
@@ -859,23 +877,7 @@ class DualTrackEngine:
                         )
                         self._last_final_provisional = True
                     else:
-                        try:
-                            self.translator._record_memory(
-                                channel=ch,
-                                src_lang=src_lang_f,
-                                tgt_lang=tgt_lang_f,
-                                src=clause,
-                                tgt=draft_txt,
-                                speaker=getattr(self, "_current_speaker", ""),
-                            )
-                        except TypeError:
-                            self.translator._record_memory(
-                                channel=ch,
-                                src_lang=src_lang_f,
-                                tgt_lang=tgt_lang_f,
-                                src=clause,
-                                tgt=draft_txt,
-                            )
+                        # 延后到子句循环结束后统一决定写入记忆，避免多子句合并精修时重复写入
                         self._pending_refine_specs.append(
                             {
                                 "clause": clause,
@@ -951,6 +953,34 @@ class DualTrackEngine:
             self.translated_bits.append(mt.text)
             speakable.append(mt.text.strip())
             sub_lines.append({"src": clause, "tgt": mt.text})
+        # 若整句所有子句均走 skip_llm（无需后台精修），此刻立即写入 DialogueMemory 一次
+        if (
+            self._pending_refine_specs
+            and not any(not s.get("skip_llm") for s in self._pending_refine_specs)
+            and hasattr(self.translator, "_record_memory")
+        ):
+            spk_now = str(getattr(self, "_current_speaker", "") or "")
+            for s in self._pending_refine_specs:
+                draft_s = str(s.get("draft") or "").strip()
+                if not draft_s:
+                    continue
+                try:
+                    self.translator._record_memory(
+                        channel=str(s["channel"]),
+                        src_lang=str(s["src_lang"]),
+                        tgt_lang=str(s["tgt_lang"]),
+                        src=str(s["clause"]),
+                        tgt=draft_s,
+                        speaker=spk_now,
+                    )
+                except TypeError:
+                    self.translator._record_memory(
+                        channel=str(s["channel"]),
+                        src_lang=str(s["src_lang"]),
+                        tgt_lang=str(s["tgt_lang"]),
+                        src=str(s["clause"]),
+                        tgt=draft_s,
+                    )
         self.stats.mt_raw = " ".join(raw_bits).strip() if raw_bits else None
         # 仅真正拆开时暴露 sub_lines（单句保持 null，兼容旧消费者）
         self.stats.sub_lines = sub_lines if len(sub_lines) >= 2 else None
@@ -1044,7 +1074,16 @@ class DualTrackEngine:
                         )
                         self._draft_mt = draft
                     if draft is not None:
-                        draft.offer(text, src_lang=src_lang_p, utt_id=self._utt_id)
+                        sil_now = self._trailing_silence_sec()
+                        try:
+                            draft.offer(
+                                text,
+                                src_lang=src_lang_p,
+                                utt_id=self._utt_id,
+                                trailing_silence_sec=sil_now,
+                            )
+                        except TypeError:
+                            draft.offer(text, src_lang=src_lang_p, utt_id=self._utt_id)
                 if has_repeated_span(text):
                     self._loop_hits = int(getattr(self, "_loop_hits", 0) or 0) + 1
                 else:
@@ -1083,6 +1122,7 @@ class DualTrackEngine:
         if dec.action in (ArbiterAction.WAIT_PARTIAL, ArbiterAction.WAIT_COMPLETION):
             if not self._holding_cut:
                 self._hold_t0 = time.perf_counter()
+                self._hold_speech_sec = 0.0
             self._holding_cut = True
             reopen = getattr(self.endpoint, "reopen_after_hold", None)
             if callable(reopen):
@@ -1091,6 +1131,7 @@ class DualTrackEngine:
         if dec.action in (ArbiterAction.CUT, ArbiterAction.CUT_FORCED):
             self._holding_cut = False
             self._hold_t0 = 0.0
+            self._hold_speech_sec = 0.0
             self._forced_truncation = bool(dec.forced_truncation)
             # 仲裁 reason 透传；探针只记不改行为
             self._probe_cut_reason = str(getattr(dec, "reason", "") or "arbiter")
@@ -1113,6 +1154,7 @@ class DualTrackEngine:
         print(f"--- 仲裁收句（{reason}, hold_timeout）---")
         self._holding_cut = False
         self._hold_t0 = 0.0
+        self._hold_speech_sec = 0.0
         self.arbiter.reset()
         # hold_timeout / flush_hold → 探针 cut_reason
         if reason == "flush_hold":
@@ -1551,10 +1593,60 @@ class DualTrackEngine:
                 ]
             else:
                 run_specs = pending_specs
+                # 未合并时，仅将保留分句里 skip_llm=True 的子句补写一次 DialogueMemory
+                if hasattr(self.translator, "_record_memory"):
+                    for s in run_specs:
+                        if not s.get("skip_llm"):
+                            continue
+                        draft_s = str(s.get("draft") or "").strip()
+                        if not draft_s:
+                            continue
+                        try:
+                            self.translator._record_memory(
+                                channel=str(s["channel"]),
+                                src_lang=str(s["src_lang"]),
+                                tgt_lang=str(s["tgt_lang"]),
+                                src=str(s["clause"]),
+                                tgt=draft_s,
+                                speaker=spk_id,
+                            )
+                        except TypeError:
+                            self.translator._record_memory(
+                                channel=str(s["channel"]),
+                                src_lang=str(s["src_lang"]),
+                                tgt_lang=str(s["tgt_lang"]),
+                                src=str(s["clause"]),
+                                tgt=draft_s,
+                            )
 
             def _emit_done_draft() -> None:
                 from .event_bus import FinalRefineEvent
 
+                # 精修任务被调度器丢弃时仍把 CT2 草稿写入 DialogueMemory，防止上下文/Copilot 漏轮
+                if hasattr(self.translator, "_record_memory"):
+                    for s in run_specs:
+                        if s.get("skip_llm"):
+                            continue
+                        draft_s = str(s.get("draft") or "").strip()
+                        if not draft_s:
+                            continue
+                        try:
+                            self.translator._record_memory(
+                                channel=str(s["channel"]),
+                                src_lang=str(s["src_lang"]),
+                                tgt_lang=str(s["tgt_lang"]),
+                                src=str(s["clause"]),
+                                tgt=draft_s,
+                                speaker=spk_id,
+                            )
+                        except TypeError:
+                            self.translator._record_memory(
+                                channel=str(s["channel"]),
+                                src_lang=str(s["src_lang"]),
+                                tgt_lang=str(s["tgt_lang"]),
+                                src=str(s["clause"]),
+                                tgt=draft_s,
+                            )
                 bus_snap.publish(
                     FinalRefineEvent(
                         utt_id=utt_id_snap,
@@ -1721,6 +1813,49 @@ class DualTrackEngine:
                 self.audio_sec += c.size / float(config.SAMPLE_RATE)
         self._pre_samples = 0
 
+    def _try_semantic_fast_cut(self) -> SpeechSegment | None:
+        """语义快切：当 ENDPOINT_SEMANTIC_ENABLED=True 且当前 partial 高置信完整时，
+        允许在 0.25s 静音时提前收句（优先于同块启动新投机，避免 10 线程双解码碰撞）。"""
+        if not (
+            bool(getattr(config, "ENDPOINT_SEMANTIC_ENABLED", False))
+            and self.in_speech
+            and not self._holding_cut
+            and self._cut_ready is None
+            and self.buf.size > 0
+            and (self._last_partial_text or "").strip()
+        ):
+            return None
+        fast_sil = float(getattr(config, "ENDPOINT_FAST_SILENCE_SEC", 0.25))
+        sil_now = self._trailing_silence_sec()
+        if sil_now < fast_sil:
+            return None
+        td = getattr(self.arbiter, "_turn_detector", None)
+        if td is None:
+            return None
+        audio_fast = self.buf.asarray()
+        if audio_fast.size < int(
+            float(getattr(config, "MIN_SPEECH_SEC", 0.55)) * config.SAMPLE_RATE
+        ):
+            return None
+        try:
+            ass = td.assess(
+                self._last_partial_text,
+                force_src_lang=self.force_src_lang,
+                audio=audio_fast,
+            )
+        except TypeError:
+            ass = td.assess(self._last_partial_text)
+        if ass.state != "complete":
+            return None
+        self._probe_cut_reason = "semantic_fast_cut"
+        print(f"--- 语义快切 (sil={sil_now:.2f}s >= {fast_sil:.2f}s) ---")
+        self.endpoint.reset()
+        return SpeechSegment(
+            audio=audio_fast,
+            start_sample=0,
+            end_sample=int(audio_fast.size),
+        )
+
     def feed_chunk(
         self,
         chunk: np.ndarray,
@@ -1735,8 +1870,11 @@ class DualTrackEngine:
             self._cut_ready = None
             return self._finalize_utt(seg_ready, mute_cb=mute_cb)
 
-        # 本块可能 emit cut 前，基于已有静音触发投机
+        # 本块可能 emit cut 前，基于已有静音触发投机（若即将语义快切则跳过，防双解码碰撞）
         if self.in_speech:
+            fast_pre = self._try_semantic_fast_cut()
+            if fast_pre is not None:
+                return self._finalize_utt(fast_pre, mute_cb=mute_cb)
             self._maybe_speculate()
             self._probe_tick()
 
@@ -1745,44 +1883,68 @@ class DualTrackEngine:
             self._capture_emit_path()
             self._capture_open_probe()
 
+        chunk_appended = False
         if self._holding_cut and self.in_speech:
             chunk_f = np.asarray(chunk, dtype=np.float32).reshape(-1)
             self.buf.append(chunk_f)
+            chunk_appended = True
             self.audio_sec += chunk_f.size / float(config.SAMPLE_RATE)
             # hold 期间必须更新静音钟 — 否则句中气口
             # 会起 spec job，恢复说话后 sil 仍高、不 cancel，
             # CUT 对过期快照见 miss_grow（weekday holding_cut）。
             self._note_chunk_energy(chunk_f)
+            if self._engine_silence_sec == 0.0:
+                self._hold_speech_sec = (
+                    float(getattr(self, "_hold_speech_sec", 0.0) or 0.0)
+                    + chunk_f.size / float(config.SAMPLE_RATE)
+                )
+            else:
+                self._hold_speech_sec = 0.0
             reopen = getattr(self.endpoint, "reopen_after_hold", None)
             if callable(reopen):
                 reopen()
-            # hold 中恢复说话 → 仲裁可能 CUT 前先丢过期 spec
-            self._maybe_speculate()
-            now = time.perf_counter()
-            hold_lim = float(getattr(config, "ENDPOINT_HOLD_TIMEOUT_SEC", 3.0) or 0.0)
-            if (
-                hold_lim > 0
-                and self._hold_t0 > 0
-                and (now - self._hold_t0) >= hold_lim
-            ):
-                held = self._force_hold_cut("hold_timeout")
+            # hold 中持续恢复说话 >= 150ms → 撤销 _holding_cut 与 arbiter，绝不在句中腰斩
+            if self._hold_speech_sec >= 0.15:
+                print(
+                    f"--- 仲裁取消（说话人恢复发言 {self._hold_speech_sec:.2f}s）---"
+                )
+                self._holding_cut = False
+                self._hold_t0 = 0.0
+                self._hold_speech_sec = 0.0
+                on_resumed = getattr(self.arbiter, "on_speech_resumed", None)
+                if callable(on_resumed):
+                    on_resumed()
+                else:
+                    self.arbiter.reset()
+                self._clear_speculate(reason="speech")
             else:
-                buf_audio = self.buf.asarray() if self.buf.size > 0 else None
-                try:
-                    dec = self.arbiter.tick(
-                        self._last_partial_text,
-                        self._asr_seq,
-                        now=now,
-                        force_src_lang=self.force_src_lang,
-                        audio=buf_audio,
-                    )
-                except TypeError:
-                    dec = self.arbiter.tick(
-                        self._last_partial_text, self._asr_seq, now=now
-                    )
-                held = self._apply_arbiter(dec, mute_cb=mute_cb)
-            if held is not None:
-                return self._finalize_utt(held, mute_cb=mute_cb)
+                # hold 中恢复说话 → 仲裁可能 CUT 前先丢过期 spec
+                self._maybe_speculate()
+                now = time.perf_counter()
+                hold_lim = float(getattr(config, "ENDPOINT_HOLD_TIMEOUT_SEC", 3.0) or 0.0)
+                if (
+                    hold_lim > 0
+                    and self._hold_t0 > 0
+                    and (now - self._hold_t0) >= hold_lim
+                ):
+                    held = self._force_hold_cut("hold_timeout")
+                else:
+                    buf_audio = self.buf.asarray() if self.buf.size > 0 else None
+                    try:
+                        dec = self.arbiter.tick(
+                            self._last_partial_text,
+                            self._asr_seq,
+                            now=now,
+                            force_src_lang=self.force_src_lang,
+                            audio=buf_audio,
+                        )
+                    except TypeError:
+                        dec = self.arbiter.tick(
+                            self._last_partial_text, self._asr_seq, now=now
+                        )
+                    held = self._apply_arbiter(dec, mute_cb=mute_cb)
+                if held is not None:
+                    return self._finalize_utt(held, mute_cb=mute_cb)
 
         # 引擎仍在本句时必须吃进当前块：endpoint 收句瞬间 in_speech 已 False，
         # 若只看 endpoint 会丢掉收尾 chunk → final ASR 少末字（多少/怎么样）。
@@ -1792,7 +1954,7 @@ class DualTrackEngine:
                 self._begin_utt(preserve_hold=bool(self._holding_cut))
                 if not self._holding_cut:
                     self._drain_preroll_into_buf()
-            if not self._holding_cut:
+            if not self._holding_cut and not chunk_appended:
                 chunk_f = np.asarray(chunk, dtype=np.float32).reshape(-1)
                 self.buf.append(chunk_f)
                 self.audio_sec += chunk_f.size / float(config.SAMPLE_RATE)
@@ -1822,6 +1984,12 @@ class DualTrackEngine:
                     ).start()
                 else:
                     self._run_partial(audio_snap, new_audio, seq, mute_cb=mute_cb)
+
+            # 同块先查语义快切，再决定是否启动新投机（彻底消除同块 10 线程双解码碰撞）
+            if seg is None:
+                fast_seg = self._try_semantic_fast_cut()
+                if fast_seg is not None:
+                    return self._finalize_utt(fast_seg, mute_cb=mute_cb)
 
             self._maybe_speculate()
             self._probe_tick()
@@ -1956,49 +2124,12 @@ class DualTrackEngine:
                     return out
 
         if seg is None:
-            # 语义快切：当 ENDPOINT_SEMANTIC_ENABLED=True 且当前 partial 高置信完整时，
-            # 允许在 0.25s 静音时提前触发仲裁收句（不等到默认 0.45s）。
-            if (
-                bool(getattr(config, "ENDPOINT_SEMANTIC_ENABLED", False))
-                and self.in_speech
-                and not self._holding_cut
-                and self._cut_ready is None
-                and self.buf.size > 0
-                and (self._last_partial_text or "").strip()
-            ):
-                fast_sil = float(getattr(config, "ENDPOINT_FAST_SILENCE_SEC", 0.25))
-                sil_now = self._trailing_silence_sec()
-                if sil_now >= fast_sil:
-                    td = getattr(self.arbiter, "_turn_detector", None)
-                    audio_fast = self.buf.asarray()
-                    if (
-                        td is not None
-                        and td.assess(
-                            self._last_partial_text,
-                            force_src_lang=self.force_src_lang,
-                            audio=audio_fast,
-                        ).state
-                        == "complete"
-                    ):
-                        if audio_fast.size >= int(
-                            float(getattr(config, "MIN_SPEECH_SEC", 0.55))
-                            * config.SAMPLE_RATE
-                        ):
-                            seg = SpeechSegment(
-                                audio=audio_fast,
-                                start_sample=0,
-                                end_sample=int(audio_fast.size),
-                            )
-                            self._probe_cut_reason = "semantic_fast_cut"
-                            print(
-                                f"--- 语义快切 (sil={sil_now:.2f}s >= {fast_sil:.2f}s) ---"
-                            )
-                            self.endpoint.reset()
-                            return self._finalize_utt(seg, mute_cb=mute_cb)
-            if seg is None:
-                if not self.in_speech and not self._holding_cut:
-                    self._push_preroll(np.asarray(chunk, dtype=np.float32).reshape(-1))
-                return None
+            fast_seg = self._try_semantic_fast_cut()
+            if fast_seg is not None:
+                return self._finalize_utt(fast_seg, mute_cb=mute_cb)
+            if not self.in_speech and not self._holding_cut:
+                self._push_preroll(np.asarray(chunk, dtype=np.float32).reshape(-1))
+            return None
 
         # 短/弱片段：VAD 可能在 engine.in_speech 前 emit segment。
         # 在仲裁 hold 前先 _begin_utt（从 seg 播种 buf），避免
@@ -2012,9 +2143,20 @@ class DualTrackEngine:
                 self.audio_sec = a.size / float(config.SAMPLE_RATE)
 
         if not self._holding_cut:
-            dec = self.arbiter.on_vad_candidate(
-                self._asr_seq, now=time.perf_counter()
-            )
+            buf_audio = self.buf.asarray() if self.buf.size > 0 else None
+            try:
+                dec = self.arbiter.on_vad_candidate(
+                    self._asr_seq,
+                    now=time.perf_counter(),
+                    partial_busy=bool(self._partial_busy),
+                    text=self._last_partial_text,
+                    force_src_lang=self.force_src_lang,
+                    audio=buf_audio,
+                )
+            except TypeError:
+                dec = self.arbiter.on_vad_candidate(
+                    self._asr_seq, now=time.perf_counter()
+                )
             held = self._apply_arbiter(dec, mute_cb=mute_cb)
             if held is None and self._holding_cut:
                 return None

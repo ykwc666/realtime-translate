@@ -86,6 +86,7 @@ class TtsPlayer:
         self.out_dir.mkdir(parents=True, exist_ok=True)
         self._voices: dict[str, PiperVoice] = {}
         self._voice_lock = threading.Lock()  # _load / 后台预载 互斥
+        self._synth_lock = threading.Lock()  # espeak-ng C 全局状态非线程安全，串行化 synthesize
         self._warmed = False
         self._preload_thread: threading.Thread | None = None
         self._io_lock = threading.RLock()  # duplex：mic+环回共用同一播放器（可重入）
@@ -100,6 +101,7 @@ class TtsPlayer:
         self._persist_sr: int | None = None
         self._persist_q: queue.Queue[_PersistItem] = queue.Queue()
         self._persist_leftover = np.zeros(0, dtype=np.float32)
+        self._persist_leftover_gen = -1
         self._persist_lock = threading.Lock()
         self._persist_play_done = threading.Event()
         self._persist_play_done.set()
@@ -285,11 +287,20 @@ class TtsPlayer:
         t0 = time.perf_counter()
         chunks: list[np.ndarray] = []
         sample_rate = 22050
-        for chunk in voice.synthesize(text):
-            sample_rate = int(chunk.sample_rate)
-            audio = np.asarray(chunk.audio_float_array, dtype=np.float32)
-            if audio.size:
-                chunks.append(audio)
+        synth_lock = getattr(self, "_synth_lock", None)
+        if synth_lock is not None:
+            with synth_lock:
+                for chunk in voice.synthesize(text):
+                    sample_rate = int(chunk.sample_rate)
+                    audio = np.asarray(chunk.audio_float_array, dtype=np.float32)
+                    if audio.size:
+                        chunks.append(audio)
+        else:
+            for chunk in voice.synthesize(text):
+                sample_rate = int(chunk.sample_rate)
+                audio = np.asarray(chunk.audio_float_array, dtype=np.float32)
+                if audio.size:
+                    chunks.append(audio)
         ms = (time.perf_counter() - t0) * 1000
         ready_t = time.perf_counter()
         if not chunks:
@@ -341,6 +352,7 @@ class TtsPlayer:
         self._persist_drain()
         with self._persist_lock:
             self._persist_leftover = np.zeros(0, dtype=np.float32)
+            self._persist_leftover_gen = self._gen
         self._persist_play_done.set()
         if not bool(getattr(config, "TTS_PERSISTENT_OUTPUT", False)):
             try:
@@ -477,7 +489,13 @@ class TtsPlayer:
                 self._persist_stream is not None
                 and self._persist_sr == int(sample_rate)
             ):
-                return 0.0, True
+                is_active = False
+                try:
+                    is_active = bool(self._persist_stream.active)
+                except Exception:  # noqa: BLE001
+                    is_active = False
+                if is_active:
+                    return 0.0, True
 
             old = self._persist_stream
             self._persist_stream = None
@@ -485,12 +503,15 @@ class TtsPlayer:
         if old is not None:
             try:
                 old.stop()
+            except Exception:  # noqa: BLE001
+                pass
+            try:
                 old.close()
             except Exception:  # noqa: BLE001
                 pass
 
         def persist_callback(outdata, frames, _time_info, status) -> None:  # noqa: ANN001
-            # 无锁/无 print — 仅队列与普通计数。
+            # 无锁/无 print — 仅局部快照、队列与普通计数，彻底杜绝 _persist_leftover 数据竞争。
             my_gen = self._persist_play_gen
             if status:
                 if self._persist_need_pcm and my_gen == self._gen:
@@ -499,17 +520,31 @@ class TtsPlayer:
                     self._persist_idle_callbacks += 1
             if self._stop.is_set() or my_gen != self._gen:
                 outdata.fill(0)
+                self._persist_leftover = np.zeros(0, dtype=np.float32)
+                self._persist_leftover_gen = my_gen
                 self._persist_need_pcm = False
                 self._persist_play_done.set()
                 return
+            leftover = self._persist_leftover
+            if getattr(self, "_persist_leftover_gen", my_gen) != my_gen:
+                leftover = np.zeros(0, dtype=np.float32)
             need = int(frames)
             out_pos = 0
             while need > 0:
-                if self._persist_leftover.size == 0:
+                if self._stop.is_set() or my_gen != self._gen:
+                    outdata[out_pos:].fill(0)
+                    self._persist_leftover = np.zeros(0, dtype=np.float32)
+                    self._persist_leftover_gen = my_gen
+                    self._persist_need_pcm = False
+                    self._persist_play_done.set()
+                    return
+                if leftover.size == 0:
                     try:
                         igen, piece = self._persist_q.get_nowait()
                     except queue.Empty:
                         outdata[out_pos:].fill(0)
+                        self._persist_leftover = leftover
+                        self._persist_leftover_gen = my_gen
                         if self._persist_need_pcm:
                             self._persist_active_underruns += 1
                         else:
@@ -519,12 +554,18 @@ class TtsPlayer:
                         continue  # stop 后过期
                     if piece is None:
                         outdata[out_pos:].fill(0)
+                        self._persist_leftover = np.zeros(0, dtype=np.float32)
+                        self._persist_leftover_gen = my_gen
                         self._persist_need_pcm = False
                         self._persist_play_done.set()
                         return
-                    self._persist_leftover = piece
-                take = min(need, int(self._persist_leftover.size))
-                chunk = self._persist_leftover[:take]
+                    leftover = np.asarray(piece, dtype=np.float32).reshape(-1)
+                    if leftover.size == 0:
+                        continue
+                take = min(need, int(leftover.size))
+                if take <= 0:
+                    continue
+                chunk = leftover[:take]
                 outdata[out_pos : out_pos + take, 0] = chunk
                 cb_ref = self.on_playback_pcm
                 if callable(cb_ref):
@@ -535,18 +576,24 @@ class TtsPlayer:
                 if not self._persist_wrote_nonzero and np.any(chunk):
                     self._persist_wrote_nonzero = True
                     t_cb = time.perf_counter()
-                    if self._persist_timing is not None:
-                        self._persist_timing.first_callback_t = t_cb
-                        self._persist_timing.callback_valid = True
+                    timing_ref = self._persist_timing
+                    if timing_ref is not None:
+                        timing_ref.first_callback_t = t_cb
+                        timing_ref.callback_valid = True
                         if self._persist_speak_t0:
-                            self._persist_timing.ttfa_callback_ms = (
+                            timing_ref.ttfa_callback_ms = (
                                 t_cb - self._persist_speak_t0
                             ) * 1000
-                self._persist_leftover = self._persist_leftover[take:]
+                leftover = leftover[take:]
                 out_pos += take
                 need -= take
                 self._persist_samples += take
                 self._persist_last_write_t = time.perf_counter()
+            if self._stop.is_set() or my_gen != self._gen:
+                self._persist_leftover = np.zeros(0, dtype=np.float32)
+            else:
+                self._persist_leftover = leftover
+                self._persist_leftover_gen = my_gen
 
         kwargs: dict = {
             "samplerate": int(sample_rate),
@@ -577,10 +624,12 @@ class TtsPlayer:
         samples_expected: int = 0,
     ) -> PlayTiming:
         """为单 utterance 武装持久流（调用方喂 PCM + sentinel）。"""
-        self._stop.clear()
+        self._gen += 1
+        self._persist_need_pcm = False
         self._persist_drain()
         with self._persist_lock:
             self._persist_leftover = np.zeros(0, dtype=np.float32)
+            self._persist_leftover_gen = self._gen
         open_ms, reused = self._ensure_persist_stream(sample_rate)
         timing = PlayTiming(
             persistent=True,
@@ -591,22 +640,69 @@ class TtsPlayer:
         )
         if samples_expected > 0:
             timing.expected_play_sec = samples_expected / float(sample_rate)
-        self._persist_play_done.clear()
         self._persist_timing = timing
         self._persist_speak_t0 = speak_t0
-        self._persist_play_gen = self._gen
-        self._persist_need_pcm = True
         self._persist_wrote_nonzero = False
         self._persist_samples = 0
         self._persist_active_underruns = 0
         self._persist_idle_callbacks = 0
         self._persist_last_write_t = 0.0
+        self._stop.clear()
+        # 先对齐 generation，再 clear done 事件，避免并发 callback 误判过期而提前 set()
+        self._persist_play_gen = self._gen
+        self._persist_play_done.clear()
+        if self._stop.is_set():
+            self._persist_play_done.set()
+        else:
+            self._persist_need_pcm = True
         return timing
 
     def _finish_persist_play(self, timing: PlayTiming, sample_rate: int) -> PlayTiming:
+        expected_dur = float(timing.expected_play_sec or 0.0)
+        max_wait = max(15.0, expected_dur + 8.0) if expected_dur > 0 else 60.0
+        stall_limit = 15.0
+        now0 = time.perf_counter()
+        deadline = now0 + max_wait
+        last_samples = int(self._persist_samples)
+        last_progress_t = now0
+        timed_out = False
         while not self._persist_play_done.wait(timeout=0.05):
             if self._stop.is_set():
                 break
+            now = time.perf_counter()
+            cur_samples = int(self._persist_samples)
+            if cur_samples != last_samples:
+                last_samples = cur_samples
+                last_progress_t = now
+            if now >= deadline or (expected_dur <= 0 and (now - last_progress_t) >= stall_limit):
+                timed_out = True
+                break
+        if timed_out:
+            print(
+                f"[TTS persist timeout] waited {time.perf_counter() - now0:.1f}s "
+                "without callback completion; resetting stream",
+                flush=True,
+            )
+            self._gen += 1
+            self._persist_need_pcm = False
+            self._persist_drain()
+            with self._persist_lock:
+                dead = self._persist_stream
+                self._persist_stream = None
+                self._persist_sr = None
+                self._persist_leftover = np.zeros(0, dtype=np.float32)
+                self._persist_leftover_gen = self._gen
+            if dead is not None:
+                try:
+                    dead.stop()
+                except Exception:  # noqa: BLE001
+                    pass
+                try:
+                    dead.close()
+                except Exception:  # noqa: BLE001
+                    pass
+            self._persist_play_done.set()
+            timing.interrupted = True
         t_ret = time.perf_counter()
         timing.active_underruns = int(self._persist_active_underruns)
         timing.underruns = timing.active_underruns
@@ -654,44 +750,61 @@ class TtsPlayer:
         *,
         speak_t0: float | None = None,
         first_pcm_ready_t: float | None = None,
+        owner: str | None = None,
     ) -> float:
         """可中断播放；返回实际 callback 播放秒数。"""
         if audio.size == 0:
             return 0.0
         with self._io_lock:
-            t0 = speak_t0 if speak_t0 is not None else time.perf_counter()
-            if bool(getattr(config, "TTS_PERSISTENT_OUTPUT", False)):
-                timing = self._play_persistent(
-                    audio,
-                    sample_rate,
-                    speak_t0=t0,
-                    first_pcm_ready_t=first_pcm_ready_t,
-                )
-            else:
-                timing = self._play_oneshot_stream(
-                    audio,
-                    sample_rate,
-                    speak_t0=t0,
-                    first_pcm_ready_t=first_pcm_ready_t,
-                )
-            return timing.actual_callback_play_sec or timing.expected_play_sec
+            prev_owner = self._active_owner
+            if owner is not None:
+                self._active_owner = owner
+            try:
+                t0 = speak_t0 if speak_t0 is not None else time.perf_counter()
+                if bool(getattr(config, "TTS_PERSISTENT_OUTPUT", False)):
+                    timing = self._play_persistent(
+                        audio,
+                        sample_rate,
+                        speak_t0=t0,
+                        first_pcm_ready_t=first_pcm_ready_t,
+                    )
+                else:
+                    timing = self._play_oneshot_stream(
+                        audio,
+                        sample_rate,
+                        speak_t0=t0,
+                        first_pcm_ready_t=first_pcm_ready_t,
+                    )
+                return timing.actual_callback_play_sec or timing.expected_play_sec
+            finally:
+                if owner is not None:
+                    self._active_owner = prev_owner
 
-    def play_file(self, path: Path) -> float:
+    def play_file(self, path: Path, *, owner: str | None = None) -> float:
         data, sr = sf.read(str(path), dtype="float32", always_2d=False)
         if data.ndim > 1:
             data = data.mean(axis=1)
-        return self.play_array(data, sr)
+        return self.play_array(data, sr, owner=owner)
 
     def _synth_clause(
         self, voice: PiperVoice, clause: str
     ) -> tuple[np.ndarray, int]:
         chunks: list[np.ndarray] = []
         sample_rate = 22050
-        for chunk in voice.synthesize(clause):
-            sample_rate = int(chunk.sample_rate)
-            audio = np.asarray(chunk.audio_float_array, dtype=np.float32).reshape(-1)
-            if audio.size:
-                chunks.append(audio)
+        synth_lock = getattr(self, "_synth_lock", None)
+        if synth_lock is not None:
+            with synth_lock:
+                for chunk in voice.synthesize(clause):
+                    sample_rate = int(chunk.sample_rate)
+                    audio = np.asarray(chunk.audio_float_array, dtype=np.float32).reshape(-1)
+                    if audio.size:
+                        chunks.append(audio)
+        else:
+            for chunk in voice.synthesize(clause):
+                sample_rate = int(chunk.sample_rate)
+                audio = np.asarray(chunk.audio_float_array, dtype=np.float32).reshape(-1)
+                if audio.size:
+                    chunks.append(audio)
         if not chunks:
             return np.zeros(0, dtype=np.float32), sample_rate
         return np.concatenate(chunks), sample_rate
@@ -744,7 +857,7 @@ class TtsPlayer:
                     chunks_all.append(audio)
                     expected_samples[0] += int(audio.size)
                     pcm_q.put(audio)
-                    if i == 0 and not first_ready.is_set():
+                    if not first_ready.is_set():
                         first_pcm_t_box[0] = time.perf_counter()
                         ttfa_pcm_box[0] = (first_pcm_t_box[0] - speak_t0) * 1000
                         first_ready.set()
@@ -974,24 +1087,36 @@ class TtsPlayer:
         )
 
     def speak(
-        self, text: str, lang: str, save_wav: bool = False
+        self,
+        text: str,
+        lang: str,
+        save_wav: bool = False,
+        *,
+        owner: str | None = None,
     ) -> tuple[TtsResult, float]:
         with self._io_lock:
-            if bool(getattr(config, "TTS_STREAM_PLAY", True)):
-                return self._speak_clauses(text, lang, save_wav=save_wav)
-            speak_t0 = time.perf_counter()
-            syn = self.synthesize(text, lang, save_wav=save_wav)
-            syn.ttfa_pcm_ms = syn.ttfa_ms
-            play_sec = 0.0
-            if syn.audio is not None and syn.audio.size:
-                play_sec = self.play_array(
-                    syn.audio,
-                    syn.sample_rate,
-                    speak_t0=speak_t0,
-                    first_pcm_ready_t=syn.first_pcm_ready_t,
-                )
-                syn.play_timing = self.last_play_timing
-            elif syn.path and syn.path.exists():
-                play_sec = self.play_file(syn.path)
-                syn.play_timing = self.last_play_timing
-            return syn, play_sec
+            prev_owner = self._active_owner
+            if owner is not None:
+                self._active_owner = owner
+            try:
+                if bool(getattr(config, "TTS_STREAM_PLAY", True)):
+                    return self._speak_clauses(text, lang, save_wav=save_wav)
+                speak_t0 = time.perf_counter()
+                syn = self.synthesize(text, lang, save_wav=save_wav)
+                syn.ttfa_pcm_ms = syn.ttfa_ms
+                play_sec = 0.0
+                if syn.audio is not None and syn.audio.size:
+                    play_sec = self.play_array(
+                        syn.audio,
+                        syn.sample_rate,
+                        speak_t0=speak_t0,
+                        first_pcm_ready_t=syn.first_pcm_ready_t,
+                    )
+                    syn.play_timing = self.last_play_timing
+                elif syn.path and syn.path.exists():
+                    play_sec = self.play_file(syn.path)
+                    syn.play_timing = self.last_play_timing
+                return syn, play_sec
+            finally:
+                if owner is not None:
+                    self._active_owner = prev_owner

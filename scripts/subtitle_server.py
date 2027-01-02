@@ -10,6 +10,7 @@
   DELETE /api/glossary                删除术语
   POST /api/glossary/apply-suggestions 一键采纳候选术语飞轮入库
   POST /api/speakers/rename           实时重命名说话人（Peer-1 → Alex，同步追溯历史与 Copilot 记忆）
+  POST /api/agent/ask                 跨会议深度问答（Tool-Calling Agent）
   POST /api/copilot/summary           总结最近 2 分钟对话
   POST /api/copilot/replies           生成 3 条英文回复建议
   POST /api/copilot/speak             可选 TTS 播报选中的回复
@@ -19,6 +20,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import math
 import sys
 import threading
 import time
@@ -32,6 +34,99 @@ if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
 from app.subtitle import DEFAULT_SUBTITLE_PATH  # noqa: E402
+
+_LOCALHOST_HOSTS = frozenset({"127.0.0.1", "localhost", "::1"})
+_MAX_JSON_BODY_BYTES = 1_048_576
+
+
+class _BadRequestError(Exception):
+    def __init__(self, message: str, status: int = 400) -> None:
+        super().__init__(message)
+        self.message = message
+        self.status = status
+
+
+def _is_localhost_host_header(host: str | None) -> bool:
+    if not host:
+        return False
+    raw = host.strip().lower()
+    if not raw:
+        return False
+    if raw.startswith("["):
+        end = raw.find("]")
+        if end < 0:
+            return False
+        hostname = raw[1:end]
+        rest = raw[end + 1 :]
+        if rest and (not rest.startswith(":") or not rest[1:].isdigit()):
+            return False
+        return hostname == "::1"
+    if ":" in raw:
+        parts = raw.split(":")
+        if len(parts) != 2 or not parts[1].isdigit():
+            return False
+        hostname = parts[0]
+    else:
+        hostname = raw
+    return hostname in ("127.0.0.1", "localhost")
+
+
+def _is_localhost_origin(origin: str | None) -> bool:
+    if not origin:
+        return True
+    try:
+        parsed = urlparse(origin.strip())
+    except Exception:  # noqa: BLE001
+        return False
+    return (parsed.hostname or "").lower() in _LOCALHOST_HOSTS
+
+
+def _parse_int(
+    val: Any,
+    default: int,
+    *,
+    min_val: int | None = None,
+    max_val: int | None = None,
+) -> int:
+    if val is None or val == "":
+        out = default
+    elif isinstance(val, bool):
+        raise _BadRequestError("invalid integer parameter")
+    else:
+        try:
+            out = int(val)
+        except (TypeError, ValueError) as exc:
+            raise _BadRequestError("invalid integer parameter") from exc
+    if min_val is not None:
+        out = max(min_val, out)
+    if max_val is not None:
+        out = min(max_val, out)
+    return out
+
+
+def _parse_float(
+    val: Any,
+    default: float,
+    *,
+    min_val: float | None = None,
+    max_val: float | None = None,
+) -> float:
+    if val is None or val == "":
+        out = default
+    elif isinstance(val, bool):
+        raise _BadRequestError("invalid float parameter")
+    else:
+        try:
+            out = float(val)
+        except (TypeError, ValueError) as exc:
+            raise _BadRequestError("invalid float parameter") from exc
+    if not math.isfinite(out):
+        raise _BadRequestError("non-finite float parameter")
+    if min_val is not None:
+        out = max(min_val, out)
+    if max_val is not None:
+        out = min(max_val, out)
+    return out
 
 _HTML = r"""<!DOCTYPE html>
 <html lang="zh-CN">
@@ -201,6 +296,14 @@ _HTML = r"""<!DOCTYPE html>
         <button class="btn" id="aRefresh" style="padding:2px 7px;font-size:11px;">刷新</button>
       </div>
       <div class="card row-form">
+        <div style="font-size:12px;font-weight:600;">🧠 跨会议深度问答 (Tool-Calling Agent)</div>
+        <div style="display:flex;gap:6px;">
+          <input id="aAskQuery" placeholder="问历史会议/待办/决策（多步工具推理）" style="flex:1;" />
+          <button class="btn active" id="aAskBtn">提问</button>
+        </div>
+        <div id="aAskOut" style="font-size:12px;color:#cbd5e1;white-space:pre-wrap;line-height:1.45;"></div>
+      </div>
+      <div class="card row-form">
         <div style="font-size:12px;font-weight:600;">🔍 跨会议语义检索 (SQLite + ONNX)</div>
         <div style="display:flex;gap:6px;">
           <input id="aRagQuery" placeholder="搜历史会议（支持同义/跨语言）" style="flex:1;" />
@@ -334,9 +437,10 @@ _HTML = r"""<!DOCTYPE html>
     // 搜索框非空时冻结实时覆盖，保护搜索结果不被 SSE 冲掉
     var q = (searchEl.value || "").trim().toLowerCase();
     if (q) return;
-    // 用户正在拖选文本时跳过本次重绘，保护复制体验
-    var sel = window.getSelection ? String(window.getSelection()) : "";
-    if (sel) return;
+    // 用户正在字幕区内拖选文本时跳过本次重绘（抽屉内选字不阻塞主字幕）
+    var selObj = window.getSelection ? window.getSelection() : null;
+    var sel = selObj ? String(selObj) : "";
+    if (sel && selObj && selObj.anchorNode && feed.contains(selObj.anchorNode)) return;
 
     var hist = Array.isArray(lastState.history) ? lastState.history.slice().reverse() : [];
     var partials = lastState.partials || {};
@@ -438,6 +542,12 @@ _HTML = r"""<!DOCTYPE html>
     var open = el.classList.toggle("open");
     if (open && onOpen) onOpen();
   }
+  var agentPollInFlight = false;
+  var agentSeen = { actions: 0, decisions: 0, citations: 0 };
+  function isAgentDrawerOpen() {
+    var d = document.getElementById("drawerAgent");
+    return Boolean(d && d.classList.contains("open"));
+  }
   function renderAgentState(st) {
     st = st || {};
     var acts = st.action_items || [];
@@ -445,11 +555,28 @@ _HTML = r"""<!DOCTYPE html>
     var terms = st.pending_terms || [];
     var decs = st.decisions || [];
     var oqs = st.open_questions || [];
+    var openDrawer = isAgentDrawerOpen();
+    if (openDrawer) {
+      agentSeen.actions = acts.length;
+      agentSeen.decisions = decs.length;
+      agentSeen.citations = cits.length;
+    }
+    var unreadNew = Math.max(0, acts.length - agentSeen.actions) +
+      Math.max(0, decs.length - agentSeen.decisions) +
+      Math.max(0, cits.length - agentSeen.citations);
     var badge = document.getElementById("agentBadge");
     var openCnt = acts.filter(function (a) { return a.status !== "done"; }).length + terms.length;
+    var badgeCnt = openDrawer ? openCnt : Math.max(openCnt, unreadNew);
     if (badge) {
-      badge.textContent = String(openCnt);
-      badge.style.display = openCnt > 0 ? "inline-block" : "none";
+      badge.textContent = String(badgeCnt);
+      badge.style.display = badgeCnt > 0 ? "inline-block" : "none";
+      if (!openDrawer && unreadNew > 0) {
+        badge.style.background = "#1d4ed8";
+        badge.style.color = "#ffffff";
+      } else {
+        badge.style.background = "#1e3a5f";
+        badge.style.color = "#93c5fd";
+      }
     }
     var aBox = document.getElementById("aActions");
     if (aBox) {
@@ -537,10 +664,57 @@ _HTML = r"""<!DOCTYPE html>
     }
   }
   function loadAgentState() {
+    if (agentPollInFlight) return;
+    agentPollInFlight = true;
     fetch("/api/agent/state", { cache: "no-store" })
       .then(function (r) { return r.json(); })
       .then(renderAgentState)
-      .catch(function () {});
+      .catch(function () {})
+      .finally(function () { agentPollInFlight = false; });
+  }
+  function runAgentAsk() {
+    var qEl = document.getElementById("aAskQuery");
+    var out = document.getElementById("aAskOut");
+    var q = qEl ? qEl.value.trim() : "";
+    if (!q || !out) return;
+    out.textContent = "🧠 Agent 正在多步检索与推理…";
+    fetch("/api/agent/ask", {
+      method: "POST", headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ question: q, max_steps: 3 })
+    }).then(function (r) { return r.json(); }).then(function (d) {
+      if (d.error && !d.answer) { out.textContent = "问答失败：" + d.error; return; }
+      var tag = d.used_llm ? "🧠 本地 LLM Agent" : "⚡ 离线工具链";
+      var ms = d.elapsed_ms != null ? " · " + Math.round(Number(d.elapsed_ms)) + "ms" : "";
+      var cits = d.citations || [];
+      var trace = d.trace || [];
+      var citHtml = cits.length
+        ? '<div style="margin-top:6px;font-size:11px;color:#6ee7b7;"><b>📚 引用：</b>' +
+          cits.map(function (c) {
+            var label = typeof c === "string" ? c : (c.citation || c.src || "");
+            return '<div style="color:#d1fae5;">' + esc(label) + "</div>";
+          }).join("") + "</div>"
+        : "";
+      var traceHtml = trace.length
+        ? '<details style="margin-top:6px;border-top:1px solid #243044;padding-top:5px;">' +
+          '<summary style="cursor:pointer;color:#93c5fd;font-size:11px;">Agent 执行轨迹（' + trace.length + " 步 · Thought → Tool Call → Observation）</summary>" +
+          trace.map(function (step, idx) {
+            var sNo = step.step != null ? step.step : (idx + 1);
+            var thought = step.thought || "";
+            var tool = step.tool || step.action || "";
+            var tArgs = step.args != null ? (typeof step.args === "string" ? step.args : JSON.stringify(step.args)) : "";
+            var obs = step.observation || "";
+            return '<div class="reply-box" style="margin-top:5px;font-size:11px;">' +
+              '<div style="color:#fcd34d;font-weight:600;">Step ' + esc(sNo) + "</div>" +
+              (thought ? '<div><b>Thought:</b> ' + esc(thought) + "</div>" : "") +
+              (tool ? '<div style="color:#93c5fd;"><b>Tool Call:</b> ' + esc(tool) + (tArgs ? "(" + esc(tArgs) + ")" : "") + "</div>" : "") +
+              (obs ? '<div style="color:#a7f3d0;"><b>Observation:</b> ' + esc(obs) + "</div>" : "") +
+              "</div>";
+          }).join("") + "</details>"
+        : "";
+      out.innerHTML = '<div style="margin-bottom:5px;"><span class="badge-llm">' + tag + esc(ms) + "</span></div>" +
+        '<div style="color:#f3f4f6;">' + esc(d.answer || "暂无回答") + "</div>" +
+        citHtml + traceHtml;
+    }).catch(function () { out.textContent = "深度问答服务不可用"; });
   }
   function runManualRag() {
     var qEl = document.getElementById("aRagQuery");
@@ -586,12 +760,15 @@ _HTML = r"""<!DOCTYPE html>
   document.getElementById("btnAgent").onclick = function () { toggleDrawer("drawerAgent", loadAgentState); };
   document.getElementById("btnStudio").onclick = function () { toggleDrawer("drawerStudio"); };
   document.getElementById("aRefresh").onclick = loadAgentState;
+  document.getElementById("aAskBtn").onclick = runAgentAsk;
+  document.getElementById("aAskQuery").addEventListener("keydown", function (e) { if (e.key === "Enter") runAgentAsk(); });
   document.getElementById("aRagBtn").onclick = runManualRag;
   document.getElementById("aRagQuery").addEventListener("keydown", function (e) { if (e.key === "Enter") runManualRag(); });
+  // 主动式后台轮询（抽屉关闭时每 4s 轻拉状态刷新未读角标，带并发防重入保护）
+  loadAgentState();
   setInterval(function () {
-    var d = document.getElementById("drawerAgent");
-    if (d && d.classList.contains("open")) loadAgentState();
-  }, 2500);
+    loadAgentState();
+  }, 4000);
   document.getElementById("gAdd").onclick = function () {
     var src = document.getElementById("gSrc").value.trim();
     var tgt = document.getElementById("gTgt").value.trim();
@@ -611,7 +788,9 @@ _HTML = r"""<!DOCTYPE html>
   document.getElementById("cSummary").onclick = function () {
     var out = document.getElementById("cOut");
     out.textContent = "正在总结…";
-    fetch("/api/copilot/summary", { method: "POST" }).then(function (r) { return r.json(); })
+    fetch("/api/copilot/summary", {
+      method: "POST", headers: { "Content-Type": "application/json" }, body: "{}"
+    }).then(function (r) { return r.json(); })
       .then(function (d) {
         var tag = d.used_llm ? "🧠 本地 LLM" : "⚡ 离线抽取回退";
         var pts = (d.key_points || []).map(function (x) { return "• " + x; }).join("\n");
@@ -625,7 +804,9 @@ _HTML = r"""<!DOCTYPE html>
   document.getElementById("cReplies").onclick = function () {
     var out = document.getElementById("cOut");
     out.textContent = "正在生成回复建议…";
-    fetch("/api/copilot/replies", { method: "POST" }).then(function (r) { return r.json(); })
+    fetch("/api/copilot/replies", {
+      method: "POST", headers: { "Content-Type": "application/json" }, body: "{}"
+    }).then(function (r) { return r.json(); })
       .then(function (d) {
         var rs = d.replies || [];
         if (!rs.length) { out.textContent = "暂无建议"; return; }
@@ -673,7 +854,9 @@ _HTML = r"""<!DOCTYPE html>
     var termsBox = document.getElementById("sTerms");
     out.textContent = "正在汇总会话纪要与候选术语…";
     termsBox.style.display = "none";
-    fetch("/api/session/summary", { method: "POST" }).then(function (r) { return r.json(); })
+    fetch("/api/session/summary", {
+      method: "POST", headers: { "Content-Type": "application/json" }, body: "{}"
+    }).then(function (r) { return r.json(); })
       .then(function (d) {
         var decs = (d.decisions || []).map(function (x) { return "• " + x; }).join("\n");
         var acts = (d.actions || []).map(function (x) { return "☐ " + x; }).join("\n");
@@ -706,26 +889,45 @@ _HTML = r"""<!DOCTYPE html>
       }).catch(function () { out.textContent = "纪要生成失败"; });
   };
 
+  var pollTimer = null;
+  var sseFailCount = 0;
   function startPoll() {
+    if (pollTimer) return;
     connState = "loading";
-    setInterval(function () {
+    pollTimer = setInterval(function () {
       fetch("/state", { cache: "no-store" })
         .then(function (r) { return r.json(); })
         .then(apply)
         .catch(function () {});
     }, 300);
   }
+  function stopPoll() {
+    if (pollTimer) {
+      clearInterval(pollTimer);
+      pollTimer = null;
+    }
+  }
 
   if (window.EventSource) {
     var es = new EventSource("/events");
-    es.onopen = function () { connState = "ready"; if (lastState) renderPills(lastState.ready, lastState.telemetry); };
+    es.onopen = function () {
+      sseFailCount = 0;
+      stopPoll();
+      connState = "ready";
+      if (lastState) renderPills(lastState.ready, lastState.telemetry);
+    };
     es.onmessage = function (ev) {
+      sseFailCount = 0;
       connState = "ready";
       try { apply(JSON.parse(ev.data || "{}")); } catch (e) {}
     };
     es.onerror = function () {
+      sseFailCount += 1;
       connState = "error";
       if (lastState) renderPills(lastState.ready, lastState.telemetry);
+      if (es.readyState === EventSource.CLOSED || sseFailCount >= 2) {
+        startPoll();
+      }
     };
   } else {
     startPoll();
@@ -763,12 +965,49 @@ class _Handler(BaseHTTPRequestHandler):
         self.end_headers()
         self.wfile.write(body)
 
+    def _check_localhost_security(self, method: str) -> bool:
+        """校验 Host 白名单（防 DNS 重绑定）及 POST/DELETE Origin + Content-Type（防跨站 CSRF）。"""
+        host = self.headers.get("Host")
+        if not _is_localhost_host_header(host):
+            self._send_json({"error": "forbidden host"}, status=403)
+            return False
+        if method in ("POST", "DELETE"):
+            origin = self.headers.get("Origin")
+            if origin is not None:
+                if not _is_localhost_origin(origin):
+                    self._send_json({"error": "forbidden origin"}, status=403)
+                    return False
+                if method == "POST":
+                    ctype = (self.headers.get("Content-Type") or "").lower()
+                    if "application/json" not in ctype:
+                        self._send_json({"error": "application/json required"}, status=403)
+                        return False
+        return True
+
     def _read_json_body(self) -> dict[str, Any]:
-        length = int(self.headers.get("Content-Length") or 0)
-        if length <= 0:
+        raw_len = self.headers.get("Content-Length")
+        if raw_len is None or not str(raw_len).strip():
             return {}
+        try:
+            length = int(raw_len)
+        except (TypeError, ValueError) as exc:
+            raise _BadRequestError("invalid Content-Length", status=400) from exc
+        if length < 0:
+            raise _BadRequestError("invalid Content-Length", status=400)
+        if length == 0:
+            return {}
+        if length > _MAX_JSON_BODY_BYTES:
+            raise _BadRequestError("request body too large (max 1MB)", status=413)
         raw = self.rfile.read(length).decode("utf-8", errors="replace")
-        return json.loads(raw) if raw.strip() else {}
+        if not raw.strip():
+            return {}
+        try:
+            parsed = json.loads(raw)
+        except json.JSONDecodeError as exc:
+            raise _BadRequestError(f"malformed JSON: {exc.msg}", status=400) from exc
+        if not isinstance(parsed, dict):
+            raise _BadRequestError("JSON body must be an object", status=400)
+        return parsed
 
     def _current_state_raw(self) -> str:
         sw = self.subtitle_writer
@@ -793,6 +1032,8 @@ class _Handler(BaseHTTPRequestHandler):
             )
 
     def do_GET(self) -> None:  # noqa: N802
+        if not self._check_localhost_security("GET"):
+            return
         parsed = urlparse(self.path)
         route = parsed.path
         if route in ("/", "/index.html"):
@@ -854,6 +1095,14 @@ class _Handler(BaseHTTPRequestHandler):
         self.send_error(404)
 
     def do_POST(self) -> None:  # noqa: N802
+        if not self._check_localhost_security("POST"):
+            return
+        try:
+            self._handle_post()
+        except _BadRequestError as exc:
+            self._send_json({"error": exc.message}, status=exc.status)
+
+    def _handle_post(self) -> None:
         route = urlparse(self.path).path
         if route == "/api/glossary":
             gs = self.glossary_store
@@ -904,6 +1153,12 @@ class _Handler(BaseHTTPRequestHandler):
             mem_updated = 0
             if mem is not None and hasattr(mem, "rename_speaker"):
                 mem_updated = mem.rename_speaker(old_id, new_name)
+            ag = self.agent
+            if ag is not None and hasattr(ag, "rename_speaker"):
+                try:
+                    ag.rename_speaker(old_id, new_name)
+                except Exception:  # noqa: BLE001
+                    pass
             ms = self.memory_store
             vp = None
             getter = self.speaker_tracker_getter
@@ -914,11 +1169,17 @@ class _Handler(BaseHTTPRequestHandler):
                         vp = trk.rename(old_id, new_name)
                 except Exception:  # noqa: BLE001
                     vp = None
+            session_id = getattr(ag, "session_id", None) if ag is not None else None
             if ms is not None and hasattr(ms, "rename_speaker"):
                 try:
-                    ms.rename_speaker(old_id, new_name, voiceprint=vp)
+                    ms.rename_speaker(
+                        old_id, new_name, session_id=session_id, voiceprint=vp
+                    )
                 except TypeError:
-                    ms.rename_speaker(old_id, new_name)
+                    try:
+                        ms.rename_speaker(old_id, new_name, voiceprint=vp)
+                    except TypeError:
+                        ms.rename_speaker(old_id, new_name)
             self._send_json(
                 {
                     "ok": True,
@@ -929,12 +1190,50 @@ class _Handler(BaseHTTPRequestHandler):
                 }
             )
             return
+        if route == "/api/agent/ask":
+            ag = self.agent
+            body = self._read_json_body()
+            question = str(body.get("question") or "").strip()
+            max_steps = _parse_int(body.get("max_steps"), 3, min_val=1, max_val=5)
+            if not question:
+                self._send_json({"error": "question required"}, status=400)
+                return
+            if ag is None or not hasattr(ag, "ask_agent"):
+                self._send_json(
+                    {
+                        "error": "agent ask unavailable",
+                        "answer": "",
+                        "citations": [],
+                        "trace": [],
+                        "used_llm": False,
+                        "elapsed_ms": 0.0,
+                    },
+                    status=503,
+                )
+                return
+            llm_client = getattr(self.copilot, "llm", None)
+            try:
+                res = ag.ask_agent(
+                    question, llm_client=llm_client, max_steps=max_steps
+                )
+            except TypeError:
+                res = ag.ask_agent(question, llm_client=llm_client)
+            if not isinstance(res, dict):
+                res = {
+                    "answer": str(res or ""),
+                    "citations": [],
+                    "trace": [],
+                    "used_llm": False,
+                    "elapsed_ms": 0.0,
+                }
+            self._send_json(res)
+            return
         if route == "/api/agent/rag":
             ms = self.memory_store
             body = self._read_json_body()
             query = str(body.get("query") or "").strip()
             speaker = str(body.get("speaker") or "").strip() or None
-            top_k = int(body.get("top_k") or 5)
+            top_k = _parse_int(body.get("top_k"), 5, min_val=1, max_val=50)
             if ms is None or not query:
                 self._send_json({"hits": []})
                 return
@@ -978,7 +1277,7 @@ class _Handler(BaseHTTPRequestHandler):
         if route == "/api/agent/actions/toggle":
             ag = self.agent
             body = self._read_json_body()
-            aid = int(body.get("id") or 0)
+            aid = _parse_int(body.get("id"), 0)
             st = str(body.get("status") or "done").strip()
             if ag is None or aid <= 0:
                 self._send_json({"ok": False}, status=400)
@@ -1011,7 +1310,10 @@ class _Handler(BaseHTTPRequestHandler):
                 if a.get("task") and a.get("status") != "dismissed"
             ]
             if cp is not None:
-                res = cp.summarize_recent(window_sec=3600.0)
+                try:
+                    res = cp.summarize_recent(window_sec=3600.0, extra_turns=hist)
+                except TypeError:
+                    res = cp.summarize_recent(window_sec=3600.0)
                 decisions_out = ag_decisions or (res.get("key_points") or [])
                 actions_out = ag_actions
                 open_qs = res.get("open_questions") or []
@@ -1043,7 +1345,7 @@ class _Handler(BaseHTTPRequestHandler):
                 self._send_json({"summary": "Copilot 未启用", "key_points": [], "open_questions": []})
                 return
             body = self._read_json_body()
-            window_sec = float(body.get("window_sec") or 120.0)
+            window_sec = _parse_float(body.get("window_sec"), 120.0, min_val=1.0, max_val=86400.0)
             self._send_json(cp.summarize_recent(window_sec=window_sec))
             return
         if route == "/api/copilot/replies":
@@ -1052,16 +1354,16 @@ class _Handler(BaseHTTPRequestHandler):
                 self._send_json({"replies": []})
                 return
             body = self._read_json_body()
-            n = int(body.get("n") or 3)
+            n = _parse_int(body.get("n"), 3, min_val=1, max_val=10)
             self._send_json(cp.suggest_replies(n=n))
             return
         if route == "/api/copilot/speak":
             cb = self.speak_cb
             body = self._read_json_body()
             text = str(body.get("text") or "").strip()
-            lang = str(body.get("lang") or "en").strip()
-            if not text or not callable(cb):
-                self._send_json({"ok": False}, status=400)
+            lang = str(body.get("lang") or "en").strip().lower()
+            if not text or len(text) > 400 or lang not in ("en", "zh") or not callable(cb):
+                self._send_json({"ok": False, "error": "invalid text or lang"}, status=400)
                 return
             cb(text, lang)
             self._send_json({"ok": True})
@@ -1069,6 +1371,8 @@ class _Handler(BaseHTTPRequestHandler):
         self.send_error(404)
 
     def do_DELETE(self) -> None:  # noqa: N802
+        if not self._check_localhost_security("DELETE"):
+            return
         parsed = urlparse(self.path)
         if parsed.path == "/api/glossary":
             gs = self.glossary_store
@@ -1126,7 +1430,7 @@ class _Handler(BaseHTTPRequestHandler):
 
 class _BabelLiveHTTPServer(ThreadingHTTPServer):
     daemon_threads = True
-    allow_reuse_address = True
+    allow_reuse_address = sys.platform != "win32"
 
 
 def make_server(

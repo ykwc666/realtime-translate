@@ -324,12 +324,19 @@ class LlmTranslator:
             glossary_entries=glossary_entries,
             model_name=self.cfg.model,
         )
-        dyn_max_tokens = max(48, min(256, int(len(text or "") * 2.5) + 24))
+        src_len = len(text or "")
+        if src_lang == "zh" and tgt_lang == "en":
+            dyn_max_tokens = max(48, min(256, int(src_len * 3.0) + 32))
+        elif src_lang == "en" and tgt_lang == "zh":
+            dyn_max_tokens = max(48, min(256, int(src_len * 1.2) + 32))
+        else:
+            dyn_max_tokens = max(48, min(256, int(src_len * 2.5) + 24))
         extra_kw: dict[str, Any] = {}
         if getattr(self, "_is_local", False):
+            stop_seqs = ["\n", "\n\n"] if "\n" not in (text or "") else ["\n\n"]
             extra_kw = {
-                "temperature": 0.1,
-                "stop": ["\n\n"],
+                "temperature": self.cfg.temperature,
+                "stop": stop_seqs,
                 "cache_prompt": True,
             }
         raw = self.chat_text(
@@ -558,7 +565,7 @@ class LocalLlamaTranslator:
             t0 = time.perf_counter()
             port = _pick_free_port()
             is_qwen3 = "qwen3" in self.model_path.name.lower()
-            # 实测（Ryzen 7 4800H AVX2）：f16 KV + --cache-reuse 256 最快且无多轮量化幻觉；
+            # 实测（Ryzen 7 4800H AVX2）：f16 KV + --cache-reuse 64 最快且无多轮量化幻觉；
             # -fa on / -ctk q8_0 / --spec-type ngram-cache 在该 CPU 上更慢且长对话易塌缩
             cmd = [
                 str(self.server_exe),
@@ -577,7 +584,7 @@ class LocalLlamaTranslator:
                 "-c",
                 str(self.n_ctx),
                 "--cache-reuse",
-                "256",
+                "64",
             ]
             if is_qwen3:
                 cmd.extend(["--reasoning", "off", "--reasoning-budget", "0"])

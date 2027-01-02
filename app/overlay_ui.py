@@ -93,16 +93,43 @@ class OverlayViewModel:
         }
 
 
+def _get_win32_user32():
+    """返回已显式声明 64 位安全 argtypes/restype 的 user32 句柄。"""
+    if sys.platform != "win32":
+        return None
+    import ctypes
+    from ctypes import wintypes
+
+    user32 = ctypes.windll.user32
+    user32.GetWindowLongW.argtypes = [wintypes.HWND, ctypes.c_int]
+    user32.GetWindowLongW.restype = ctypes.c_long
+    user32.SetWindowLongW.argtypes = [wintypes.HWND, ctypes.c_int, ctypes.c_long]
+    user32.SetWindowLongW.restype = ctypes.c_long
+    user32.RegisterHotKey.argtypes = [wintypes.HWND, ctypes.c_int, wintypes.UINT, wintypes.UINT]
+    user32.RegisterHotKey.restype = wintypes.BOOL
+    user32.UnregisterHotKey.argtypes = [wintypes.HWND, ctypes.c_int]
+    user32.UnregisterHotKey.restype = wintypes.BOOL
+    user32.PeekMessageW.argtypes = [
+        ctypes.POINTER(wintypes.MSG),
+        wintypes.HWND,
+        wintypes.UINT,
+        wintypes.UINT,
+        wintypes.UINT,
+    ]
+    user32.PeekMessageW.restype = wintypes.BOOL
+    return user32
+
+
 def _set_win32_click_through(hwnd: int, enabled: bool) -> bool:
     if sys.platform != "win32":
         return False
     try:
-        import ctypes
-
         GWL_EXSTYLE = -20
         WS_EX_LAYERED = 0x00080000
         WS_EX_TRANSPARENT = 0x00000020
-        user32 = ctypes.windll.user32
+        user32 = _get_win32_user32()
+        if user32 is None:
+            return False
         style = user32.GetWindowLongW(hwnd, GWL_EXSTYLE)
         new_style = (style | WS_EX_LAYERED | WS_EX_TRANSPARENT) if enabled else (style & ~WS_EX_TRANSPARENT)
         user32.SetWindowLongW(hwnd, GWL_EXSTYLE, new_style)
@@ -117,6 +144,7 @@ class OverlayApp:
     def __init__(self, server_url: str = "http://127.0.0.1:8765") -> None:
         self.server_url = server_url.rstrip("/")
         self.vm = OverlayViewModel()
+        self._vm_lock = threading.Lock()
         self._stop = threading.Event()
         self._drag_x = 0
         self._drag_y = 0
@@ -147,17 +175,43 @@ class OverlayApp:
         )
         lbl_status.pack(side="left", padx=8)
 
+        def _safe_after(ms: int, fn) -> None:  # noqa: ANN001
+            if self._stop.is_set():
+                return
+            try:
+                root.after(ms, fn)
+            except tk.TclError:
+                pass
+
+        def _on_close() -> None:
+            self._stop.set()
+            try:
+                root.destroy()
+            except tk.TclError:
+                pass
+
+        root.protocol("WM_DELETE_WINDOW", _on_close)
+
+        hotkey_ok = False
+
         def _toggle_ct() -> None:
-            on = self.vm.toggle_click_through()
+            if not hotkey_ok:
+                lbl_status.config(text="BabelLive · 热键不可用，已禁用穿透以防锁死")
+                return
+            with self._vm_lock:
+                on = self.vm.toggle_click_through()
+                status_line = self.vm.status_line
             _set_win32_click_through(root.winfo_id(), on)
             btn_ct.config(text="穿透:开(Ctrl+Shift+T解锁)" if on else "穿透:关")
             lbl_status.config(
-                text=f"BabelLive · {'穿透中 (Ctrl+Shift+T 解锁)' if on else self.vm.status_line}"
+                text=f"BabelLive · {'穿透中 (Ctrl+Shift+T 解锁)' if on else status_line}"
             )
 
         def _hide_copilot() -> None:
             copilot_frame.pack_forget()
-            root.geometry(f"{w}x{h}")
+            cur_x = root.winfo_x()
+            cur_y = max(0, min(root.winfo_y(), max(0, sh - h - 40)))
+            root.geometry(f"{w}x{h}+{cur_x}+{cur_y}")
 
         # 独立 Copilot 浮层卡片（绝不覆写对方字幕，打开时自动增高窗口防遮挡）
         copilot_frame = tk.Frame(root, bg="#182233", bd=1, relief="solid")
@@ -204,8 +258,9 @@ class OverlayApp:
                 pass
 
         def _show_copilot(title: str, body_txt: str = "", replies: list[dict[str, Any]] | None = None) -> None:
-            self.vm.copilot_title = title
-            self.vm.copilot_text = body_txt
+            with self._vm_lock:
+                self.vm.copilot_title = title
+                self.vm.copilot_text = body_txt
             lbl_cp_title.config(text=title)
             for child in cp_body.winfo_children():
                 child.destroy()
@@ -257,7 +312,10 @@ class OverlayApp:
                     font=("Microsoft YaHei", 10),
                 ).pack(fill="x")
             copilot_frame.pack(fill="x", padx=12, pady=(4, 0), before=body)
-            root.geometry(f"{w}x{h + 135}")
+            expanded_h = min(h + 135, max(h, sh - 80))
+            cur_x = root.winfo_x()
+            cur_y = max(0, min(root.winfo_y(), max(0, sh - expanded_h - 40)))
+            root.geometry(f"{w}x{expanded_h}+{cur_x}+{cur_y}")
 
         def _post_copilot(ep: str) -> None:
             def _worker() -> None:
@@ -278,16 +336,16 @@ class OverlayApp:
                         if oqs:
                             parts.append("待确认: " + "；".join(str(x) for x in oqs[:3]))
                         txt = "\n".join(parts)
-                        root.after(0, lambda ti=title, t=txt: _show_copilot(ti, body_txt=t))
+                        _safe_after(0, lambda ti=title, t=txt: _show_copilot(ti, body_txt=t))
                     else:
                         title = f"BabelLive · 3 条英文回复建议 ({mode_tag})"
                         rs = data.get("replies") or []
                         if rs:
-                            root.after(0, lambda ti=title, items=rs: _show_copilot(ti, replies=items))
+                            _safe_after(0, lambda ti=title, items=rs: _show_copilot(ti, replies=items))
                         else:
-                            root.after(0, lambda ti=title: _show_copilot(ti, body_txt="暂无建议"))
+                            _safe_after(0, lambda ti=title: _show_copilot(ti, body_txt="暂无建议"))
                 except Exception as exc:  # noqa: BLE001
-                    root.after(0, lambda e=exc: lbl_status.config(text=f"BabelLive · Copilot失败: {e}"))
+                    _safe_after(0, lambda e=exc: lbl_status.config(text=f"BabelLive · Copilot失败: {e}"))
 
             threading.Thread(target=_worker, daemon=True).start()
 
@@ -297,11 +355,12 @@ class OverlayApp:
             webbrowser.open(self.server_url)
 
         def _cycle_opacity() -> None:
-            nxt = 0.72 if self.vm.opacity > 0.85 else (0.98 if self.vm.opacity < 0.80 else 0.90)
-            self.vm.set_opacity(nxt)
-            root.attributes("-alpha", self.vm.opacity)
+            with self._vm_lock:
+                nxt = 0.72 if self.vm.opacity > 0.85 else (0.98 if self.vm.opacity < 0.80 else 0.90)
+                alpha = self.vm.set_opacity(nxt)
+            root.attributes("-alpha", alpha)
 
-        tk.Button(header, text="×", command=root.destroy, bg="#161c26", fg="#f87171", bd=0).pack(
+        tk.Button(header, text="×", command=_on_close, bg="#161c26", fg="#f87171", bd=0).pack(
             side="right", padx=6
         )
         tk.Button(
@@ -389,45 +448,97 @@ class OverlayApp:
         lbl_me_sub.pack(fill="x")
 
         def _refresh_ui() -> None:
-            if not self.vm.click_through:
-                lbl_status.config(text=f"BabelLive · {self.vm.status_line}")
-            if self.vm.peer_text:
+            if self._stop.is_set():
+                return
+            with self._vm_lock:
+                ct = self.vm.click_through
+                status_line = self.vm.status_line
+                peer_text = self.vm.peer_text
+                peer_sub = self.vm.peer_sub
+                me_text = self.vm.me_text
+                me_sub = self.vm.me_sub
+            if not ct:
+                lbl_status.config(text=f"BabelLive · {status_line}")
+            if peer_text:
                 # 若已自带 CAM++ 说话人标签（如 [Peer-1] 或 [Alex]），不再重复拼 [对方]
-                pt = self.vm.peer_text if self.vm.peer_text.startswith("[") else f"[对方] {self.vm.peer_text}"
+                pt = peer_text if peer_text.startswith("[") else f"[对方] {peer_text}"
             else:
                 pt = ""
             lbl_peer.config(text=pt)
-            lbl_peer_sub.config(text=self.vm.peer_sub)
-            lbl_me.config(text=f"[我] {self.vm.me_text}" if self.vm.me_text else "")
-            lbl_me_sub.config(text=self.vm.me_sub)
+            lbl_peer_sub.config(text=peer_sub)
+            lbl_me.config(text=f"[我] {me_text}" if me_text else "")
+            lbl_me_sub.config(text=me_sub)
 
         # 注册 Win32 全局热键 Ctrl+Shift+T 解锁/切换穿透（轮询 PeekMessageW，绝不阻塞 Tk）
-        hotkey_ok = False
+        user32_ref = None
         if sys.platform == "win32":
             try:
                 import ctypes
                 from ctypes import wintypes
 
-                user32 = ctypes.windll.user32
-                MOD_CONTROL = 0x0002
-                MOD_SHIFT = 0x0004
-                WM_HOTKEY = 0x0312
-                PM_REMOVE = 0x0001
-                hotkey_ok = bool(user32.RegisterHotKey(None, 1, MOD_CONTROL | MOD_SHIFT, ord("T")))
-                msg = wintypes.MSG()
+                user32_ref = _get_win32_user32()
+                if user32_ref is not None:
+                    MOD_CONTROL = 0x0002
+                    MOD_SHIFT = 0x0004
+                    WM_HOTKEY = 0x0312
+                    PM_REMOVE = 0x0001
+                    hotkey_ok = bool(user32_ref.RegisterHotKey(None, 1, MOD_CONTROL | MOD_SHIFT, ord("T")))
+                    msg = wintypes.MSG()
 
-                def _poll_hotkey() -> None:
-                    if self._stop.is_set():
-                        return
-                    while user32.PeekMessageW(ctypes.byref(msg), None, WM_HOTKEY, WM_HOTKEY, PM_REMOVE):
-                        if msg.message == WM_HOTKEY and msg.wParam == 1:
-                            _toggle_ct()
-                    root.after(120, _poll_hotkey)
+                    def _poll_hotkey() -> None:
+                        if self._stop.is_set():
+                            return
+                        while user32_ref.PeekMessageW(
+                            ctypes.byref(msg), None, WM_HOTKEY, WM_HOTKEY, PM_REMOVE
+                        ):
+                            if msg.message == WM_HOTKEY and msg.wParam == 1:
+                                _toggle_ct()
+                        _safe_after(120, _poll_hotkey)
 
-                if hotkey_ok:
-                    root.after(120, _poll_hotkey)
+                    if hotkey_ok:
+                        _safe_after(120, _poll_hotkey)
             except Exception:  # noqa: BLE001
                 hotkey_ok = False
+
+        if not hotkey_ok:
+            # 热键注册失败时禁用鼠标穿透，并悬停提示，彻底杜绝用户被锁死无法点回窗口
+            btn_ct.config(state="disabled", text="穿透:不可用", fg="#6b7280")
+            tooltip_win: list[Any] = [None]
+
+            def _show_ct_tip(ev) -> None:  # noqa: ANN001
+                lbl_status.config(text="BabelLive · 热键 Ctrl+Shift+T 注册失败，已禁用穿透以防锁死")
+                try:
+                    if tooltip_win[0] is not None:
+                        return
+                    tip = tk.Toplevel(root)
+                    tip.overrideredirect(True)
+                    tip.attributes("-topmost", True)
+                    tip.geometry(f"+{ev.x_root + 8}+{ev.y_root + 18}")
+                    tk.Label(
+                        tip,
+                        text="全局热键 Ctrl+Shift+T 不可用，已禁用鼠标穿透以防窗口锁死",
+                        bg="#1f2937",
+                        fg="#fcd34d",
+                        padx=6,
+                        pady=3,
+                        font=("Microsoft YaHei", 8),
+                    ).pack()
+                    tooltip_win[0] = tip
+                except tk.TclError:
+                    pass
+
+            def _hide_ct_tip(_ev) -> None:  # noqa: ANN001
+                tip = tooltip_win[0]
+                tooltip_win[0] = None
+                if tip is not None:
+                    try:
+                        tip.destroy()
+                    except tk.TclError:
+                        pass
+                _refresh_ui()
+
+            btn_ct.bind("<Enter>", _show_ct_tip)
+            btn_ct.bind("<Leave>", _hide_ct_tip)
 
         def _listen_sse() -> None:
             while not self._stop.is_set():
@@ -440,8 +551,9 @@ class OverlayApp:
                             if not line.startswith("data: "):
                                 continue
                             data = json.loads(line[6:])
-                            self.vm.apply_state(data)
-                            root.after(0, _refresh_ui)
+                            with self._vm_lock:
+                                self.vm.apply_state(data)
+                            _safe_after(0, _refresh_ui)
                 except Exception:  # noqa: BLE001
                     if self._stop.wait(timeout=1.0):
                         return
@@ -451,11 +563,9 @@ class OverlayApp:
             root.mainloop()
         finally:
             self._stop.set()
-            if hotkey_ok and sys.platform == "win32":
+            if hotkey_ok and user32_ref is not None:
                 try:
-                    import ctypes
-
-                    ctypes.windll.user32.UnregisterHotKey(None, 1)
+                    user32_ref.UnregisterHotKey(None, 1)
                 except Exception:  # noqa: BLE001
                     pass
 

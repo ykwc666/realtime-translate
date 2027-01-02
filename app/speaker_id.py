@@ -19,6 +19,29 @@ import numpy as np
 from . import config
 
 
+def _trim_silence(
+    wav: np.ndarray,
+    sample_rate: int,
+    *,
+    rms_thr: float = 0.008,
+    frame_ms: int = 20,
+) -> tuple[np.ndarray, float]:
+    """裁掉首尾低能量静音帧（20ms RMS < 0.008），返回 (裁剪后波形, 有效语音秒数)。"""
+    frame_len = max(1, int(sample_rate * frame_ms / 1000))
+    n_frames = wav.size // frame_len
+    if n_frames <= 0:
+        return wav, 0.0
+    frames = wav[: n_frames * frame_len].reshape(n_frames, frame_len)
+    rms = np.sqrt(np.mean(np.square(frames), axis=1, dtype=np.float64))
+    active = np.flatnonzero(rms >= rms_thr)
+    if active.size == 0:
+        return wav, 0.0
+    start = int(active[0]) * frame_len
+    end = min(wav.size, (int(active[-1]) + 1) * frame_len)
+    trimmed = wav[start:end]
+    return trimmed, float(trimmed.size) / float(sample_rate)
+
+
 @dataclass(frozen=True)
 class SpeakerMatch:
     speaker_id: str  # e.g. "Peer-1", "Peer-2"
@@ -178,8 +201,13 @@ class OnlineSpeakerTracker:
         self, audio: np.ndarray, sample_rate: int = config.SAMPLE_RATE
     ) -> np.ndarray | None:
         wav = np.asarray(audio, dtype=np.float32).reshape(-1)
-        if wav.size < int(self.min_audio_sec * sample_rate):
+        min_samples = int(self.min_audio_sec * sample_rate)
+        if wav.size < min_samples:
             return None
+        # 先裁掉首尾低能量静音（避免 0.60s pre-roll + 0.45s 尾静音稀释短句声纹），过短则回退原始波形
+        trimmed, _active_sec = _trim_silence(wav, sample_rate, rms_thr=0.008, frame_ms=20)
+        if trimmed.size >= min_samples:
+            wav = trimmed
         # 仅取最长 6 秒代表性片段，防止超长句拖慢声纹提取
         max_samples = int(6.0 * sample_rate)
         if wav.size > max_samples:
@@ -199,7 +227,13 @@ class OnlineSpeakerTracker:
                 return None
             return vec / norm
 
-    def assign_embedding(self, vec: np.ndarray, *, elapsed_ms: float = 0.0) -> SpeakerMatch:
+    def assign_embedding(
+        self,
+        vec: np.ndarray,
+        *,
+        elapsed_ms: float = 0.0,
+        allow_update: bool = True,
+    ) -> SpeakerMatch:
         v = np.asarray(vec, dtype=np.float32).reshape(-1)
         norm = float(np.linalg.norm(v))
         if norm > 1e-8:
@@ -215,13 +249,18 @@ class OnlineSpeakerTracker:
 
             if best_idx >= 0 and best_sim >= self.threshold:
                 lbl, old_c, cnt = self._centroids[best_idx]
-                # 温和 EMA 更新质心，兼顾抗噪与长会议声学漂移
-                alpha = 0.20 if cnt >= 3 else 0.35
-                new_c = (1.0 - alpha) * old_c + alpha * v
-                cn = float(np.linalg.norm(new_c))
-                if cn > 1e-8:
-                    new_c = new_c / cn
-                self._centroids[best_idx] = (lbl, new_c, cnt + 1)
+                # 仅高置信匹配（>=0.65 且满足有效时长门槛）才更新质心；
+                # 持久化具名声纹超慢速更新（0.02）防单句边缘片段污染，匿名质心衰减步长
+                if allow_update and best_sim >= 0.65:
+                    if lbl in self._seeded_labels:
+                        alpha = 0.02
+                    else:
+                        alpha = max(0.05, 1.0 / (cnt + 1))
+                    new_c = (1.0 - alpha) * old_c + alpha * v
+                    cn = float(np.linalg.norm(new_c))
+                    if cn > 1e-8:
+                        new_c = new_c / cn
+                    self._centroids[best_idx] = (lbl, new_c, cnt + 1)
                 self._last_label = lbl
                 return SpeakerMatch(lbl, best_sim, False, elapsed_ms)
 
@@ -255,8 +294,11 @@ class OnlineSpeakerTracker:
                 if self._last_label:
                     return SpeakerMatch(self._last_label, 1.0, False, 0.0)
             return None
+        _trimmed, active_sec = _trim_silence(wav, sample_rate, rms_thr=0.008, frame_ms=20)
         vec = self.extract_embedding(wav, sample_rate=sample_rate)
         if vec is None:
             return None
         ms = (time.perf_counter() - t0) * 1000.0
-        return self.assign_embedding(vec, elapsed_ms=ms)
+        return self.assign_embedding(
+            vec, elapsed_ms=ms, allow_update=(active_sec >= 1.2)
+        )

@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import json
+import sys
 import urllib.request
 from pathlib import Path
 
@@ -17,7 +18,7 @@ def test_http_server_daemon_threads_and_full_history_api(tmp_path: Path) -> None
 
     srv = make_server(host="127.0.0.1", port=0, state_path=w.path, subtitle_writer=w)
     assert srv.daemon_threads is True
-    assert srv.allow_reuse_address is True
+    assert srv.allow_reuse_address is (sys.platform != "win32")
     srv.server_close()
 
     httpd, _t = serve_in_thread(host="127.0.0.1", port=0, state_path=w.path, subtitle_writer=w)

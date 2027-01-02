@@ -78,6 +78,9 @@ class TranslatePipeline:
         self.llm_client = llm_client
         self.memory_store = memory_store
         self._peer_speaker_tracker = None
+        self._prewarmed_speaker_tracker = None
+        self._tts_q = None
+        self._active_mute_cb = None
         self._boot_pool: ThreadPoolExecutor | None = None
         self._boot_futures: list[Future] = []
         self._boot_done = threading.Event()
@@ -294,6 +297,26 @@ class TranslatePipeline:
 
             self._boot_futures.append(self._boot_pool.submit(_load_llm))
 
+        def _load_speaker() -> None:
+            if not bool(getattr(config, "PEER_SPEAKER_DIARIZATION", True)):
+                return
+            try:
+                from .speaker_id import OnlineSpeakerTracker
+
+                trk = OnlineSpeakerTracker()
+                if trk.has_model():
+                    trk._ensure_extractor()
+                    self._prewarmed_speaker_tracker = trk
+                    cur_trk = self._peer_speaker_tracker
+                    if (
+                        cur_trk is not None
+                        and getattr(cur_trk, "_extractor", None) is None
+                        and getattr(trk, "_extractor", None) is not None
+                    ):
+                        cur_trk._extractor = trk._extractor
+            except Exception:  # noqa: BLE001
+                pass
+
         def _mark_done() -> None:
             for f in list(self._boot_futures):
                 try:
@@ -302,6 +325,8 @@ class TranslatePipeline:
                     print(f"[boot] background task error: {exc}", flush=True)
             self._boot_done.set()
             print("[boot] 全部后台组件预热完成", flush=True)
+            # 核心组件就绪后再低优先级后台预热 CAM++，避免与 Smart Turn/ASR 争抢启动 CPU
+            threading.Thread(target=_load_speaker, name="boot-speaker", daemon=True).start()
 
         threading.Thread(target=_mark_done, name="boot-monitor", daemon=True).start()
 
@@ -337,6 +362,13 @@ class TranslatePipeline:
         engine.event_bus = self.event_bus
         spk_tracker = getattr(engine, "speaker_tracker", None)
         if spk_tracker is not None:
+            pre = getattr(self, "_prewarmed_speaker_tracker", None)
+            if (
+                pre is not None
+                and getattr(pre, "_extractor", None) is not None
+                and getattr(spk_tracker, "_extractor", None) is None
+            ):
+                spk_tracker._extractor = pre._extractor
             self._peer_speaker_tracker = spk_tracker
             ms = getattr(self, "memory_store", None)
             if ms is not None and hasattr(ms, "list_speaker_voiceprints"):
@@ -490,6 +522,10 @@ class TranslatePipeline:
             force_src_lang="zh",
             label="mic",
         )
+        if hasattr(engine.tts_q, "set_mute_cb"):
+            engine.tts_q.set_mute_cb(mic.mute)
+        self._tts_q = engine.tts_q
+        self._active_mute_cb = mic.mute
         self._attach_engine(engine)
         mic.start()
         try:
@@ -512,9 +548,12 @@ class TranslatePipeline:
         except KeyboardInterrupt:
             print("\n退出")
         finally:
+            self._tts_q = None
+            self._active_mute_cb = None
             if self.tts is not None and aec is not None:
                 self.tts.on_playback_pcm = None
             mic.stop()
+            engine.close()
 
     def run_loopback(self) -> None:
         """仅对端→我：WASAPI 环回（预期英文）→ 中文 TTS。"""
@@ -536,6 +575,8 @@ class TranslatePipeline:
         )
         if hasattr(engine.tts_q, "set_loopback_mute_cb"):
             engine.tts_q.set_loopback_mute_cb(lb.mute)
+        self._tts_q = engine.tts_q
+        self._active_mute_cb = lb.mute if config.LOOPBACK_MUTE_ON_TTS else None
         self._attach_engine(engine)
         lb.start()
         try:
@@ -550,7 +591,10 @@ class TranslatePipeline:
         except KeyboardInterrupt:
             print("\n退出")
         finally:
+            self._tts_q = None
+            self._active_mute_cb = None
             lb.stop()
+            engine.close()
 
     def run_duplex(self, tts_route: str = "both") -> None:
         """麦（zh→en）+ 环回（en→zh）并行线程。tts_route: both | peer_only | off。"""
@@ -617,6 +661,10 @@ class TranslatePipeline:
         def _lb_mute_for_lb(m: bool) -> None:
             lb_mute_rc.acquire("loopback") if m else lb_mute_rc.release("loopback")
 
+        if hasattr(eng_mic.tts_q, "set_mute_cb"):
+            eng_mic.tts_q.set_mute_cb(_mic_mute_for_mic)
+        if hasattr(eng_lb.tts_q, "set_mute_cb") and play_lb:
+            eng_lb.tts_q.set_mute_cb(_mic_mute_for_lb)
         if hasattr(eng_mic.tts_q, "set_loopback_mute_cb"):
             eng_mic.tts_q.set_loopback_mute_cb(_lb_mute_for_mic)
         if hasattr(eng_lb.tts_q, "set_loopback_mute_cb"):
@@ -629,6 +677,18 @@ class TranslatePipeline:
             mic_mute_rc.acquire("post_pad") if muted else mic_mute_rc.release("post_pad")
             if config.LOOPBACK_MUTE_ON_TTS:
                 lb_mute_rc.acquire("post_pad") if muted else lb_mute_rc.release("post_pad")
+
+        def _mute_copilot(muted: bool) -> None:
+            mic_mute_rc.acquire("copilot") if muted else mic_mute_rc.release("copilot")
+            if config.LOOPBACK_MUTE_ON_TTS:
+                lb_mute_rc.acquire("copilot") if muted else lb_mute_rc.release("copilot")
+
+        self._tts_q = (
+            eng_mic.tts_q
+            if eng_mic.tts_q.enabled
+            else (eng_lb.tts_q if eng_lb.tts_q.enabled else None)
+        )
+        self._active_mute_cb = _mute_copilot
 
         def _run_mic() -> None:
             try:
@@ -688,6 +748,8 @@ class TranslatePipeline:
         except KeyboardInterrupt:
             print("\n退出")
         finally:
+            self._tts_q = None
+            self._active_mute_cb = None
             stop.set()
             mic.stop()
             lb.stop()

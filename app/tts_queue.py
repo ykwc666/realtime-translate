@@ -283,18 +283,24 @@ class TtsQueue:
             if mute_lb:
                 self.loopback_mute_cb(True)
             interrupted = False
+            shutdown_seen = False
+            used_owner_kw = False
             set_owner = getattr(self.tts, "set_active_owner", None)
             try:
                 if not self._alive(item):
                     self.stats.dropped += 1
                 else:
-                    if callable(set_owner):
-                        set_owner(self.channel)
-                    nxt: TtsJob | None = None
+                    _empty = object()
+                    raw_nxt: object = _empty
                     try:
-                        nxt = self._q.get_nowait()
+                        raw_nxt = self._q.get_nowait()
                     except queue.Empty:
-                        nxt = None
+                        raw_nxt = _empty
+                    nxt: TtsJob | None = None
+                    if raw_nxt is None:
+                        shutdown_seen = True
+                    elif raw_nxt is not _empty:
+                        nxt = raw_nxt  # type: ignore[assignment]
                     pref_thread: threading.Thread | None = None
                     pref_box: list = [None]
                     if nxt is not None:
@@ -320,18 +326,49 @@ class TtsQueue:
                         first_pcm_t = getattr(syn_ready, "first_pcm_ready_t", None)
                         speak_t0 = time.perf_counter()
                         if syn_ready.audio is not None and syn_ready.audio.size:
-                            play_sec = self.tts.play_array(
-                                syn_ready.audio,
-                                syn_ready.sample_rate,
-                                speak_t0=speak_t0,
-                                first_pcm_ready_t=first_pcm_t,
-                            )
+                            try:
+                                play_sec = self.tts.play_array(
+                                    syn_ready.audio,
+                                    syn_ready.sample_rate,
+                                    speak_t0=speak_t0,
+                                    first_pcm_ready_t=first_pcm_t,
+                                    owner=self.channel,
+                                )
+                                used_owner_kw = True
+                            except TypeError:
+                                if callable(set_owner):
+                                    set_owner(self.channel)
+                                play_sec = self.tts.play_array(
+                                    syn_ready.audio,
+                                    syn_ready.sample_rate,
+                                    speak_t0=speak_t0,
+                                    first_pcm_ready_t=first_pcm_t,
+                                )
                         elif syn_ready.path and syn_ready.path.exists():
-                            play_sec = self.tts.play_file(syn_ready.path)
+                            try:
+                                play_sec = self.tts.play_file(
+                                    syn_ready.path, owner=self.channel
+                                )
+                                used_owner_kw = True
+                            except TypeError:
+                                if callable(set_owner):
+                                    set_owner(self.channel)
+                                play_sec = self.tts.play_file(syn_ready.path)
                     else:
-                        syn_ready, play_sec = self.tts.speak(
-                            item.text, item.lang, save_wav=False
-                        )
+                        try:
+                            syn_ready, play_sec = self.tts.speak(
+                                item.text,
+                                item.lang,
+                                save_wav=False,
+                                owner=self.channel,
+                            )
+                            used_owner_kw = True
+                        except TypeError:
+                            if callable(set_owner):
+                                set_owner(self.channel)
+                            syn_ready, play_sec = self.tts.speak(
+                                item.text, item.lang, save_wav=False
+                            )
                         first_pcm_t = getattr(syn_ready, "first_pcm_ready_t", None)
                     interrupted = not self._alive(item)
                     if pref_thread is not None:
@@ -371,7 +408,7 @@ class TtsQueue:
                     )
                 )
             finally:
-                if callable(set_owner):
+                if not used_owner_kw and callable(set_owner):
                     set_owner(None)
                 if mute_mic or mute_lb:
                     if not bool(getattr(config, "FINALIZE_WAIT_TTS", True)):
@@ -386,5 +423,10 @@ class TtsQueue:
                         self.loopback_mute_cb(False)
                 with self._lock:
                     self._pending = max(0, self._pending - 1)
-                    if self._pending == 0 and self._q.empty() and pref_job is None:
+                    if (
+                        shutdown_seen
+                        or (self._pending == 0 and self._q.empty() and pref_job is None)
+                    ):
                         self._idle.set()
+            if shutdown_seen:
+                break
