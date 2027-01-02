@@ -367,7 +367,7 @@ class ProactiveMeetingAgent:
                     return []
                 self._seen_utt_keys.add(key)
 
-        # 1) 持久化到三层 Episodic 记忆库
+        # 1) 持久化到三层 Episodic 记忆库（向量化异步后台落库，零阻塞音频/事件主路径）
         if self.memory_store is not None:
             self.memory_store.add_turn(
                 session_id=self.session_id,
@@ -378,6 +378,7 @@ class ProactiveMeetingAgent:
                 tgt_lang=tgt_lang,
                 speaker=spk,
                 utt_id=utt_id,
+                embed_async=True,
             )
 
         # 2) Stage 1: 0ms 触发分类

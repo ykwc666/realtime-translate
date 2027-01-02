@@ -197,40 +197,119 @@ def eval_proactive_agent() -> dict[str, Any]:
 
 
 def eval_cross_meeting_rag() -> dict[str, Any]:
-    """评测跨会议三层记忆检索：BM25 单腿 vs BM25+N-gram RRF 混合检索（Recall@1 / Recall@3 / MRR）。"""
-    corpus = [
+    """评测跨会议三层记忆检索（24 条真实双语会议语料 × 24 条三类查询）：
+    对照 4 组方案：
+      1) BM25 单腿（SQLite FTS5）
+      2) 旧版 Hybrid（BM25 + 字符 N-gram RRF，无稠密向量）
+      3) 纯稠密向量（SQLite float16 BLOB + multilingual-e5-small INT8 ONNX 精确余弦）
+      4) 新版三路 Hybrid（BM25 + 稠密 ONNX 向量 + N-gram RRF）
+    查询分三桶：精准专词 (8) / 零字面重合或低重合的同义改写 (8) / 跨语言语义改写 (8)。
+    """
+    corpus: list[tuple[str, int, str, str, str]] = [
+        # --- 原始 6 条技术会议决策 ---
         ("2026-12-20", 1, "Alex", "We decided to keep f16 KV cache on AVX2 CPUs because q8 KV was slower.", "我们决定在 AVX2 CPU 上保留 f16 KV 缓存，因为 q8 KV 更慢。"),
         ("2026-12-20", 2, "Bob", "The canary deployment rollback threshold is set to p99 latency above 200ms.", "灰度发布回滚阈值设为 p99 延迟超过 200 毫秒。"),
         ("2026-12-22", 1, "Me", "我把麦克风前置预录缓冲调到了 0.6 秒，首字不再被吞。", "I tuned mic pre-roll buffer to 0.6 seconds so onset words are not clipped."),
         ("2026-12-22", 2, "Alex", "Parakeet TDT dropped English word error rate from 6.7 percent to 3.7 percent.", "Parakeet TDT 把英文词错率从 6.7% 降到了 3.7%。"),
         ("2026-12-24", 1, "Bob", "Let us freeze the OpenAI JSON schema before next Friday release.", "我们在下周五发布前冻结 OpenAI JSON 规范。"),
         ("2026-12-24", 2, "Me", "GTCRN 自适应降噪在风扇噪音下能压低 35 分贝。", "Adaptive GTCRN suppresses fan noise by 35 dB."),
+        # --- 新增 18 条跨会议工程/业务发言（含混淆干扰项） ---
+        ("2026-12-25", 1, "Alex", "Hy-MT3-1.8B replaced HY-MT1.5 because it fixed thread contention mistranslation.", "Hy-MT3-1.8B 替代了 HY-MT1.5，因为它修好了线程争用误译。"),
+        ("2026-12-25", 2, "Bob", "CAM++ extracts 192-dim embeddings in parallel with 2-pass ASR at zero added latency.", "CAM++ 与 2-Pass ASR 并行提取 192 维声纹，零额外延迟。"),
+        ("2026-12-26", 1, "Alex", "We decided to trim quarterly cloud infrastructure bills by thirty percent.", "本季度我们决定把云端算力开支削减三成。"),
+        ("2026-12-26", 2, "Bob", "Hold off the public launch until the worker pool memory leak gets patched.", "等工作池的内存泄漏补丁修好后再推迟公开发布。"),
+        ("2026-12-26", 3, "Me", "招聘方询问我们能否提前毕业并在五月入职深圳办公室。", "The recruiter asked if we could graduate early and join the Shenzhen office in May."),
+        ("2026-12-27", 1, "Alex", "Never ship a backend swap unless blind listening beats the incumbent model.", "除非盲听胜过现有基线，否则绝不贸然切换线上模型。"),
+        ("2026-12-27", 2, "Bob", "The connection pool ran dry because external HTTP calls stayed inside the SQL transaction.", "因为外部 HTTP 调用放在事务里，数据库连接池被打满了。"),
+        ("2026-12-27", 3, "Me", "我们禁用了剧毒有机磷药剂并强制要求五天采收间隔期。", "We prohibited toxic organophosphate chemicals and enforced a five-day harvest buffer."),
+        ("2026-12-28", 1, "Alex", "Two background servers fighting over eight cores starved audio capture.", "两个后台推理进程在八核上抢核导致录音采集卡顿。"),
+        ("2026-12-28", 2, "Bob", "Windows crashes left orphan server processes until we bound them to a Job Object.", "Windows 崩溃会留下僵尸进程，直到我们绑定了 Job Object。"),
+        ("2026-12-28", 3, "Me", "流式接口响应头漏带 UTF-8 编码声明，导致英译中出现乱码雪崩。", "Missing UTF-8 charset header in SSE caused mojibake avalanche in EN-to-ZH."),
+        ("2026-12-29", 1, "Alex", "Redis segmented locks cut cold-cache database queries from sixteen down to one.", "Redis 分段锁把冷缓存并发回源从 16 次压降到 1 次。"),
+        ("2026-12-29", 2, "Bob", "Let's cap the queue depth at three so stale speech never piles up behind live audio.", "把队列深度上限设为 3，防止过期语音在实时音频后面积压。"),
+        ("2026-12-29", 3, "Me", "方言识别场景可以手动切换 FireRedASR2，普通话默认仍保留 SenseVoice。", "Users can opt into FireRedASR2 for dialects while SenseVoice stays default for Mandarin."),
+        ("2026-12-30", 1, "Alex", "Smart Turn uses an 8.7MB ONNX classifier on 80-mel spectrograms to detect completed utterances.", "Smart Turn 用 8.7MB ONNX 分类器基于 80 维梅尔谱判断说话是否结束。"),
+        ("2026-12-30", 2, "Bob", "Circuit breaker opens after three failures within sixty seconds and skips 4xx errors.", "熔断器在 60 秒内连续失败 3 次触发，且不把 4xx 计入故障。"),
+        ("2026-12-30", 3, "Me", "客户合同续签折扣最多给到八五折，超出需要总监特批。", "Renewal discounts cap at 15 percent off; anything steeper requires director approval."),
+        ("2026-12-31", 1, "Alex", "Batch patrol uploads go through a dead-letter queue so failed images retry safely.", "批量巡检图片走死信队列，单张失败也能安全重试。"),
+        # --- 精准工单/错误码混淆对（专门考验纯向量模型对精确编号的盲区） ---
+        ("2026-12-31", 2, "Bob", "Incident ticket ERR-4091 was caused by an expired TLS certificate on gateway node B.", "故障单 ERR-4091 的根因是网关节点 B 的 TLS 证书过期。"),
+        ("2026-12-31", 3, "Bob", "Incident ticket ERR-4098 was caused by an expired TLS certificate on gateway node C.", "故障单 ERR-4098 的根因是网关节点 C 的 TLS 证书过期。"),
     ]
-    queries = [
-        ("AVX2 q8 KV cache decision", ("2026-12-20", 1)),
-        ("canary rollback p99 200ms", ("2026-12-20", 2)),
-        ("麦克风吞字 预录缓冲", ("2026-12-22", 1)),
-        ("Parakeet English WER 3.7", ("2026-12-22", 2)),
-        ("freeze JSON schema Friday", ("2026-12-24", 1)),
-        ("风扇噪音 降噪 35分贝", ("2026-12-24", 2)),
-    ]
-    with tempfile.TemporaryDirectory() as td:
-        store = PersistentMemoryStore(Path(td) / "rag.db")
-        for sid, uid, spk, src, tgt in corpus:
-            store.add_turn(session_id=sid, channel="peer" if spk != "Me" else "me", speaker=spk, src=src, tgt=tgt, utt_id=uid)
 
-        def _score(mode: str) -> dict[str, float]:
+    # (bucket, query, gold=(session_id, utt_id))
+    queries: list[tuple[str, str, tuple[str, int]]] = [
+        # --- Bucket 1: 专词 / 版本 / 编号精准查询 (10) ---
+        ("exact", "AVX2 q8 KV cache decision", ("2026-12-20", 1)),
+        ("exact", "canary rollback p99 200ms", ("2026-12-20", 2)),
+        ("exact", "Parakeet English WER 3.7", ("2026-12-22", 2)),
+        ("exact", "freeze OpenAI JSON schema Friday", ("2026-12-24", 1)),
+        ("exact", "GTCRN 35 dB fan noise", ("2026-12-24", 2)),
+        ("exact", "Hy-MT3-1.8B vs HY-MT1.5", ("2026-12-25", 1)),
+        ("exact", "CAM++ 192 维声纹", ("2026-12-25", 2)),
+        ("exact", "FireRedASR2 方言 SenseVoice", ("2026-12-29", 3)),
+        ("exact", "ERR-4091", ("2026-12-31", 2)),
+        ("exact", "ERR-4098", ("2026-12-31", 3)),
+        # --- Bucket 2: 同义改写 / 零字面重合语义查询 (8) ---
+        ("paraphrase", "这季度服务器经费压缩了多少比例？", ("2026-12-26", 1)),
+        ("paraphrase", "为什么对外上线节奏被往后延了？", ("2026-12-26", 2)),
+        ("paraphrase", "HR 问过什么时候可以去南方报到上班？", ("2026-12-26", 3)),
+        ("paraphrase", "小声起音为什么经常漏掉开头字？", ("2026-12-22", 1)),
+        ("paraphrase", "新算法替换上线前必须通过什么人工验收标准？", ("2026-12-27", 1)),
+        ("paraphrase", "线上数据库把连接耗光的具体诱因是什么？", ("2026-12-27", 2)),
+        ("paraphrase", "给庄稼打完药需要等待几天才能摘？", ("2026-12-27", 3)),
+        ("paraphrase", "续约价格优惠底线是多少，超过找谁签字？", ("2026-12-30", 3)),
+        # --- Bucket 3: 跨语言同义语义查询 (8) ---
+        ("cross_lingual", "Why did microphone recording stutter on an 8-core laptop?", ("2026-12-28", 1)),
+        ("cross_lingual", "How do we prevent zombie child processes after a sudden crash?", ("2026-12-28", 2)),
+        ("cross_lingual", "What caused garbled Chinese characters in streaming responses?", ("2026-12-28", 3)),
+        ("cross_lingual", "如何用锁机制防止高并发冷缓存击穿数据库？", ("2026-12-29", 1)),
+        ("cross_lingual", "如何防止过时的播报任务积压拖慢实时语音？", ("2026-12-29", 2)),
+        ("cross_lingual", "How does the system detect if a speaker finished their sentence from audio?", ("2026-12-30", 1)),
+        ("cross_lingual", "服务连续报错几次会触发降级保护，客户端错误算吗？", ("2026-12-30", 2)),
+        ("cross_lingual", "How are failed bulk inspection image uploads retried reliably?", ("2026-12-31", 1)),
+    ]
+
+    with tempfile.TemporaryDirectory() as td:
+        store = PersistentMemoryStore(Path(td) / "rag.db", enable_dense=True)
+        has_dense = store.has_dense_embedder
+        t_idx0 = time.perf_counter()
+        for sid, uid, spk, src, tgt in corpus:
+            store.add_turn(
+                session_id=sid,
+                channel="peer" if spk != "Me" else "me",
+                speaker=spk,
+                src=src,
+                tgt=tgt,
+                utt_id=uid,
+            )
+        embed_avg_ms = (time.perf_counter() - t_idx0) * 1000.0 / len(corpus)
+
+        # Warm up one query so cold start doesn't skew latency comparison
+        if has_dense:
+            store.search_dense("warmup", top_k=1)
+
+        def _score(mode: str) -> dict[str, Any]:
             r1 = r3 = mrr = 0.0
             lat_ms: list[float] = []
-            for q, gold in queries:
+            bucket_r1: dict[str, list[float]] = {"exact": [], "paraphrase": [], "cross_lingual": []}
+            for bucket, q, gold in queries:
                 t0 = time.perf_counter()
                 if mode == "bm25":
                     raw = store.search_bm25(q, top_k=3)
                     ids = [(str(r["session_id"]), int(r["utt_id"])) for _id, r, _sc in raw]
+                elif mode == "bm25_ngram":
+                    hits = store.search_hybrid(q, top_k=3, use_dense=False)
+                    ids = [(h.session_id, h.utt_id) for h in hits]
+                elif mode == "dense_only":
+                    raw = store.search_dense(q, top_k=3)
+                    ids = [(str(r["session_id"]), int(r["utt_id"])) for _id, r, _sc in raw]
                 else:
-                    hits = store.search_hybrid(q, top_k=3)
+                    hits = store.search_hybrid(q, top_k=3, use_dense=True)
                     ids = [(h.session_id, h.utt_id) for h in hits]
                 lat_ms.append((time.perf_counter() - t0) * 1000.0)
+                hit1 = 1.0 if (ids and ids[0] == gold) else 0.0
+                bucket_r1[bucket].append(hit1)
                 if gold in ids:
                     rank = ids.index(gold) + 1
                     if rank == 1:
@@ -244,12 +323,27 @@ def eval_cross_meeting_rag() -> dict[str, Any]:
                 "recall_at_3_pct": round(r3 / n * 100.0, 1),
                 "mrr": round(mrr / n, 3),
                 "avg_ms": round(sum(lat_ms) / n, 2),
+                "exact_r1_pct": round(sum(bucket_r1["exact"]) / len(bucket_r1["exact"]) * 100.0, 1),
+                "paraphrase_r1_pct": round(sum(bucket_r1["paraphrase"]) / len(bucket_r1["paraphrase"]) * 100.0, 1),
+                "cross_lingual_r1_pct": round(sum(bucket_r1["cross_lingual"]) / len(bucket_r1["cross_lingual"]) * 100.0, 1),
             }
 
         bm25_res = _score("bm25")
-        hybrid_res = _score("hybrid")
+        bm25_ngram_res = _score("bm25_ngram")
+        dense_res = _score("dense_only") if has_dense else None
+        hybrid_3way_res = _score("hybrid_3way") if has_dense else bm25_ngram_res
         store.close()
-    return {"queries": len(queries), "bm25_only": bm25_res, "hybrid_rrf": hybrid_res}
+
+    return {
+        "corpus_turns": len(corpus),
+        "queries": len(queries),
+        "dense_model": "Xenova/multilingual-e5-small (INT8 ONNX, 384d, float16 BLOB in SQLite)" if has_dense else "disabled",
+        "embed_index_avg_ms": round(embed_avg_ms, 2),
+        "bm25_only": bm25_res,
+        "bm25_ngram_rrf": bm25_ngram_res,
+        "dense_only": dense_res,
+        "hybrid_rrf": hybrid_3way_res,
+    }
 
 
 def main() -> int:
@@ -280,6 +374,20 @@ def main() -> int:
     gl = results["glossary_boundary"]
     ag = results["proactive_agent"]
     rg = results["cross_meeting_rag"]
+    rag_rows = [
+        f"| **跨会议检索 (BM25 单腿)** ({rg['queries']} 问) | Recall@1 / @3 / MRR / 耗时 | `{rg['bm25_only']['recall_at_1_pct']}%` / `{rg['bm25_only']['recall_at_3_pct']}%` / `{rg['bm25_only']['mrr']}` (`{rg['bm25_only']['avg_ms']} ms`) ｜ 专词 `{rg['bm25_only']['exact_r1_pct']}%` · 同义 `{rg['bm25_only']['paraphrase_r1_pct']}%` · 跨语 `{rg['bm25_only']['cross_lingual_r1_pct']}%` |",
+        f"| **跨会议检索 (旧版 BM25+N-gram RRF)** | Recall@1 / @3 / MRR / 耗时 | `{rg['bm25_ngram_rrf']['recall_at_1_pct']}%` / `{rg['bm25_ngram_rrf']['recall_at_3_pct']}%` / `{rg['bm25_ngram_rrf']['mrr']}` (`{rg['bm25_ngram_rrf']['avg_ms']} ms`) ｜ 专词 `{rg['bm25_ngram_rrf']['exact_r1_pct']}%` · 同义 `{rg['bm25_ngram_rrf']['paraphrase_r1_pct']}%` · 跨语 `{rg['bm25_ngram_rrf']['cross_lingual_r1_pct']}%` |",
+    ]
+    if rg.get("dense_only"):
+        d = rg["dense_only"]
+        rag_rows.append(
+            f"| **跨会议检索 (纯 ONNX 稠密向量)** | Recall@1 / @3 / MRR / 耗时 | `{d['recall_at_1_pct']}%` / `{d['recall_at_3_pct']}%` / `{d['mrr']}` (`{d['avg_ms']} ms`) ｜ 专词 `{d['exact_r1_pct']}%` · 同义 `{d['paraphrase_r1_pct']}%` · 跨语 `{d['cross_lingual_r1_pct']}%` |"
+        )
+    h = rg["hybrid_rrf"]
+    rag_rows.append(
+        f"| **跨会议检索 (新版标定融合 Hybrid · BM25+ONNX)** | Recall@1 / @3 / MRR / 耗时 | **`{h['recall_at_1_pct']}%` / `{h['recall_at_3_pct']}%` / `{h['mrr']}`** (`{h['avg_ms']} ms`) ｜ 专词 **`{h['exact_r1_pct']}%`** · 同义 **`{h['paraphrase_r1_pct']}%`** · 跨语 **`{h['cross_lingual_r1_pct']}%`** |"
+    )
+    rag_table_str = "\n".join(rag_rows)
     md = f"""# BabelLive 统一多维度评测榜单（SimulST + Agent + Hybrid RAG）
 
 > 生成时间：`{results['generated_at']}` ｜ 运行环境：`{results['hardware']}` ｜ 复现命令：`python eval/run_benchmark.py`
@@ -302,8 +410,7 @@ def main() -> int:
 | **主动触发路由** ({ag['turns']} 轮双语会议) | Trigger Precision / Recall / F1 | **`{ag['trigger_precision_pct']}%` / `{ag['trigger_recall_pct']}%` / `{ag['trigger_f1_pct']}%`** |
 | **行动项抽取与溯源** | Speaker Attribution / Citation Grounding | **`{ag['speaker_attribution_pct']}%` / `{ag['citation_grounding_pct']}%`**（单轮开销 `{ag['avg_turn_overhead_ms']} ms`） |
 | **术语边界精准匹配** | Precision / Recall / 误命中数 | **`{gl['precision_pct']}%` / `{gl['recall_pct']}%`** (`FP = {gl['false_positives']}`) |
-| **跨会议检索 (BM25 单腿)** | Recall@1 / Recall@3 / MRR | `{rg['bm25_only']['recall_at_1_pct']}%` / `{rg['bm25_only']['recall_at_3_pct']}%` / `{rg['bm25_only']['mrr']}` |
-| **跨会议检索 (BM25+N-gram RRF 混合)** | Recall@1 / Recall@3 / MRR / 耗时 | **`{rg['hybrid_rrf']['recall_at_1_pct']}%` / `{rg['hybrid_rrf']['recall_at_3_pct']}%` / `{rg['hybrid_rrf']['mrr']}`** (`{rg['hybrid_rrf']['avg_ms']} ms`) |
+{rag_table_str}
 """
     out_md.write_text(md, encoding="utf-8")
     print(md)

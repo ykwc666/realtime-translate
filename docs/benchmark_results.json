@@ -1,5 +1,5 @@
 {
-  "generated_at": "2026-12-31 10:31:16",
+  "generated_at": "2027-01-02 10:01:23",
   "hardware": "AMD Ryzen 7 4800H (8C/16T, AVX2, Pure CPU, No GPU)",
   "simulst_local_agreement": {
     "trajectories": 4,
@@ -22,21 +22,48 @@
     "actions_extracted": 5,
     "speaker_attribution_pct": 100.0,
     "citation_grounding_pct": 100.0,
-    "avg_turn_overhead_ms": 2.32
+    "avg_turn_overhead_ms": 2.64
   },
   "cross_meeting_rag": {
-    "queries": 6,
+    "corpus_turns": 26,
+    "queries": 26,
+    "dense_model": "Xenova/multilingual-e5-small (INT8 ONNX, 384d, float16 BLOB in SQLite)",
+    "embed_index_avg_ms": 17.87,
     "bm25_only": {
-      "recall_at_1_pct": 100.0,
+      "recall_at_1_pct": 69.2,
+      "recall_at_3_pct": 76.9,
+      "mrr": 0.724,
+      "avg_ms": 0.48,
+      "exact_r1_pct": 100.0,
+      "paraphrase_r1_pct": 25.0,
+      "cross_lingual_r1_pct": 75.0
+    },
+    "bm25_ngram_rrf": {
+      "recall_at_1_pct": 69.2,
+      "recall_at_3_pct": 76.9,
+      "mrr": 0.731,
+      "avg_ms": 2.37,
+      "exact_r1_pct": 100.0,
+      "paraphrase_r1_pct": 25.0,
+      "cross_lingual_r1_pct": 75.0
+    },
+    "dense_only": {
+      "recall_at_1_pct": 92.3,
       "recall_at_3_pct": 100.0,
-      "mrr": 1.0,
-      "avg_ms": 0.34
+      "mrr": 0.955,
+      "avg_ms": 7.03,
+      "exact_r1_pct": 100.0,
+      "paraphrase_r1_pct": 87.5,
+      "cross_lingual_r1_pct": 87.5
     },
     "hybrid_rrf": {
-      "recall_at_1_pct": 100.0,
+      "recall_at_1_pct": 92.3,
       "recall_at_3_pct": 100.0,
-      "mrr": 1.0,
-      "avg_ms": 0.68
+      "mrr": 0.955,
+      "avg_ms": 8.77,
+      "exact_r1_pct": 100.0,
+      "paraphrase_r1_pct": 87.5,
+      "cross_lingual_r1_pct": 87.5
     }
   },
   "verified_audio_models": {

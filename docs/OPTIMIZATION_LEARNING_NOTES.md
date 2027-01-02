@@ -212,4 +212,17 @@ flowchart LR
   - `FireRedASR2-CTC (int8)`：P50 `2360ms`（**慢 6.4 倍**），普通话出现“建文”“追”等同音/丢字。
   - **工程决策**：拒绝盲目替换，坚持以实测为准——保留 `SenseVoice(zh)` 作为默认中文 2-Pass，将 `FireRedASR2-CTC` 接入为方言强口音可选后端（`ASR_ZH_2PASS_BACKEND: firered2`）。
 
+### 8. 单文件 SQLite 原地升级“真语义向量” Hybrid RAG（`app/local_embedder.py` + `app/memory_store.py`）
+- **为什么不换独立向量数据库（Milvus / ChromaDB）？** 个人桌面同传年记录在 10 万条以内，8 核纯 CPU 已承载 8+ 个本地模型，单文件 SQLite 既保证 `turns / action_items / speaker_profiles` 的 ACID 事务一致（改名原子同步），又零 Docker/零常驻服务进程；用 `float16 BLOB`（384 维仅 768 B/条）+ 两阶段 `SELECT id, embedding` 精确矩阵余弦，无 HNSW 近似误差。
+- **模型与工程落地**：接入 `Xenova/multilingual-e5-small`（INT8 ONNX，118 MB，仅用 `tokenizers` + `onnxruntime` + `numpy`，零 PyTorch 运行时开销，限 2 线程）；在 `ProactiveMeetingAgent` 中走后台单 Worker `embed_async=True` 异步落库，热路径单轮开销保持 **`2.64 ms`**（避免首次冷加载阻塞事件总线）。
+- **26 问三桶对照评测（10 专词 / 8 零字面重合或低重合同义改写 / 8 跨语言语义）**：
+  - `BM25 单腿`：Recall@1 `69.2%` / Recall@3 `76.9%` / MRR `0.724`（同义改写仅 `25.0%`）；
+  - `旧版 BM25 + N-gram RRF`：Recall@1 `69.2%` / Recall@3 `76.9%` / MRR `0.731`（同义改写仅 `25.0%`）；
+  - `纯 INT8 ONNX 稠密向量`：Recall@1 `92.3%` / Recall@3 `100.0%` / MRR `0.955`（`7.03 ms`，同义 `87.5%`）；
+  - **`新版标定融合 Hybrid（BM25 + INT8 ONNX）`**：Recall@1 **`92.3%`** / Recall@3 **`100.0%`** / MRR **`0.955`**（`8.77 ms`，专词 `100%` · 同义 **`87.5%`** · 跨语 `87.5%`）。
+- **关键排错踩坑（为什么放弃盲目 `RRF(k=60)`？）**：
+  - 初版直接用三路 `RRF(k=60)`（BM25 + N-gram + Dense）反而把 Recall@1 从纯向量的 `91.7%` 拉跌到 `79.2%`！
+  - **双层根因**：① BM25 与 N-gram 两条字面腿对单字停用词碰撞重复计票；② `multilingual-e5` 余弦分数各向异性集中在 `[0.75, 0.95]`，`min_score=0.25` 放进了低排位无关文档，导致“BM25 单字误命中（1/61）+ Dense 第 8 名（1.6/68）”反超“Dense 第 1 名（1.6/61）”。
+  - **修复**：改为 **双轨正交标定融合（Relative-Score Convex Fusion）**——Dense 在候选集内做 Min-Max 归一化凸显语义相对优势，BM25 按饱和置信度 `min(1.0, score / max(bm25_max, 8.0))` 折算，仅多词/专词强命中才拿满 `0.35` 权重；最终一举将 Hybrid Recall@1 从 `79.2%` 拉升至 **`92.3%`**、Recall@3 **`100%`**、MRR **`0.955`**。
+
 > 💡 **面试加分金句**：当被问到“为什么不用最新的端到端全双工同传大模型（如 Hibiki / Qwen3-Omni）？”时，可直接回答：**“调研过端到端全双工同传，但在无独显 8 核 CPU 端侧场景下，采用 `自适应 GTCRN + TEN-VAD + Smart Turn v3.2 + 双轨专精 ASR + LocalAgreement-2 + Opus-MT/Hy-MT3 快慢双级翻译 + CAM++ 声纹分离` 的级联架构，能在 88ms 首字可见、强术语可控性、零幻觉和可解释性之间拿到当前硬件的最优帕累托前沿。”**

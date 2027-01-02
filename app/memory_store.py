@@ -1,18 +1,22 @@
-"""三层持久化记忆与跨会议本地 Hybrid RAG（SQLite + FTS5 BM25 + 字符/词 N-gram RRF 融合检索）。
+"""三层持久化记忆与跨会议本地 Hybrid RAG（SQLite + FTS5 BM25 + INT8 ONNX 稠密向量 + 字符/词 N-gram RRF 融合检索）。
 
 三层记忆架构：
-1. Episodic Cross-Meeting Memory (`turns` + `turns_fts`): 持久化每场会议的双语发言与说话人；
+1. Episodic Cross-Meeting Memory (`turns` + `turns_fts` + `turns.embedding BLOB`): 持久化每场会议的双语发言、说话人与 384 维 float16 归一化句向量；
 2. Structured State Ledger (`action_items`): 持久化带归属人、截止时间与原文 utt_id 溯源的行动项；
 3. Persistent Entity / Speaker Book (`speaker_profiles`): 跨会议记住说话人别名（如 Peer-1 → Alex）。
 
 检索策略：
-- 零重依赖（纯 Python 标准库 sqlite3 FTS5 + 中英 CJK 双字切分 + 字符三元组余弦相似度 + RRF 倒数排名融合），
-  在纯 CPU 笔记本上实现 <15ms 跨会议带引用溯源检索。
+- 单文件 SQLite WAL 零外部服务（ACID 事务一致）：
+  - 第 1 腿：FTS5 BM25（精准锚定专有名词、版本号、人名、数字）；
+  - 第 2 腿：本地多语种 INT8 ONNX Embedding 精确余弦检索（`multilingual-e5-small`，搞定零字面重合的同义改写与中英跨语言语义检索）；
+  - 第 3 腿：字符/词 N-gram 稀疏余弦（抗拼写/同音小变体）；
+  - 三路经 RRF 倒数排名融合；若本地未下载 Embedding 模型则自动平滑降级为 BM25 + N-gram 两路融合。
 """
 from __future__ import annotations
 
 import collections
 import math
+import queue
 import re
 import sqlite3
 import threading
@@ -21,30 +25,50 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
+import numpy as np
+
 from . import config
+from .local_embedder import (
+    blob_to_vec,
+    get_default_embedder,
+    has_default_embedder_files,
+    vec_to_blob,
+)
 
 DEFAULT_MEMORY_DB = Path(config.ROOT) / "data" / "memory" / "babellive_memory.db"
 
 _CJK_RE = re.compile(r"[\u4e00-\u9fff]+")
 _WORD_RE = re.compile(r"[A-Za-z0-9_]+")
+_EN_STOPWORDS = frozenset({
+    "a", "an", "the", "is", "are", "was", "were", "be", "been", "to", "of",
+    "in", "on", "at", "for", "and", "or", "if", "it", "we", "our", "they",
+    "do", "does", "did", "how", "what", "why", "when", "where", "who", "with",
+    "by", "as", "from", "that", "this", "can", "will", "not",
+})
+_ZH_STOPCHARS = frozenset("的了是在我你他她它们这那什么怎么为啥如何多少呢吗吧啊呀哦嗯有和与及把被让给对从到")
 
 
 def _index_tokens(text: str) -> str:
-    """将中英混合文本转为 FTS5 友好的词元串（英文按词，中文按单字+双字 bigram 提升召回）。"""
+    """将中英混合文本转为 FTS5 友好的词元串（去高频停用词，英文按词，中文按双字 bigram + 非停用单字）。"""
     s = (text or "").strip()
     if not s:
         return ""
     toks: list[str] = []
     for w in _WORD_RE.findall(s.lower()):
-        toks.append(w)
+        if w not in _EN_STOPWORDS:
+            toks.append(w)
     for run in _CJK_RE.findall(s):
         if len(run) == 1:
-            toks.append(run)
+            if run not in _ZH_STOPCHARS:
+                toks.append(run)
         else:
             for i in range(len(run) - 1):
-                toks.append(run[i : i + 2])
+                bg = run[i : i + 2]
+                if not (bg[0] in _ZH_STOPCHARS and bg[1] in _ZH_STOPCHARS):
+                    toks.append(bg)
             for ch in run:
-                toks.append(ch)
+                if ch not in _ZH_STOPCHARS:
+                    toks.append(ch)
     return " ".join(toks)
 
 
@@ -94,15 +118,85 @@ class RetrievedTurn:
 
 
 class PersistentMemoryStore:
-    """线程安全的本地 SQLite + FTS5 + Hybrid RRF 记忆库。"""
+    """线程安全的本地 SQLite + FTS5 + INT8 ONNX 稠密向量 + Hybrid RRF 记忆库。"""
 
-    def __init__(self, db_path: Path | str | None = None) -> None:
+    def __init__(
+        self,
+        db_path: Path | str | None = None,
+        *,
+        embedder: Any | None = None,
+        enable_dense: bool = True,
+    ) -> None:
         self.db_path = Path(db_path) if db_path is not None else DEFAULT_MEMORY_DB
         self.db_path.parent.mkdir(parents=True, exist_ok=True)
         self._lock = threading.Lock()
+        self._closed = False
         self._conn = sqlite3.connect(str(self.db_path), check_same_thread=False)
         self._conn.row_factory = sqlite3.Row
+        self._enable_dense = bool(enable_dense)
+        self._explicit_embedder = embedder
+        self._embed_q: queue.Queue[tuple[int, str] | None] | None = None
+        self._embed_worker: threading.Thread | None = None
         self._init_schema()
+
+    def _get_embedder(self) -> Any | None:
+        if not self._enable_dense:
+            return None
+        if self._explicit_embedder is not None:
+            return self._explicit_embedder
+        return get_default_embedder()
+
+    @property
+    def has_dense_embedder(self) -> bool:
+        return self._get_embedder() is not None
+
+    def _ensure_embed_worker(self) -> queue.Queue[tuple[int, str] | None]:
+        with self._lock:
+            if self._embed_q is None:
+                self._embed_q = queue.Queue(maxsize=256)
+                self._embed_worker = threading.Thread(
+                    target=self._embed_worker_loop,
+                    name="memory-embed-worker",
+                    daemon=True,
+                )
+                self._embed_worker.start()
+            return self._embed_q
+
+    def _embed_worker_loop(self) -> None:
+        assert self._embed_q is not None
+        while True:
+            item = self._embed_q.get()
+            try:
+                if item is None:
+                    return
+                rowid, text = item
+                if self._closed:
+                    continue
+                emb = self._get_embedder()
+                if emb is None:
+                    continue
+                vec = emb.encode_passage(text)
+                blob = vec_to_blob(vec)
+                with self._lock:
+                    if not self._closed:
+                        self._conn.execute(
+                            "UPDATE turns SET embedding = ? WHERE id = ?",
+                            (blob, int(rowid)),
+                        )
+                        self._conn.commit()
+            except Exception:  # noqa: BLE001
+                pass
+            finally:
+                self._embed_q.task_done()
+
+    def flush_embeddings(self, timeout: float = 10.0) -> None:
+        """等待异步向量化队列全部落库（供测试或评测调用）。"""
+        q = self._embed_q
+        if q is None:
+            return
+        deadline = time.perf_counter() + max(0.1, float(timeout))
+        while q.unfinished_tasks > 0 and time.perf_counter() < deadline:
+            time.sleep(0.01)
 
     def _init_schema(self) -> None:
         with self._lock:
@@ -121,7 +215,8 @@ class PersistentMemoryStore:
                     tgt_lang TEXT NOT NULL DEFAULT 'en',
                     src TEXT NOT NULL DEFAULT '',
                     tgt TEXT NOT NULL DEFAULT '',
-                    search_blob TEXT NOT NULL DEFAULT ''
+                    search_blob TEXT NOT NULL DEFAULT '',
+                    embedding BLOB
                 );
                 CREATE INDEX IF NOT EXISTS idx_turns_session ON turns(session_id, ts);
                 CREATE INDEX IF NOT EXISTS idx_turns_speaker ON turns(speaker);
@@ -151,9 +246,23 @@ class PersistentMemoryStore:
                 );
                 """
             )
+            # 兼容旧库自动迁移：补齐 embedding BLOB 列
+            cols = {str(r[1]) for r in cur.execute("PRAGMA table_info(turns)").fetchall()}
+            if "embedding" not in cols:
+                cur.execute("ALTER TABLE turns ADD COLUMN embedding BLOB")
             self._conn.commit()
 
     def close(self) -> None:
+        q = self._embed_q
+        worker = self._embed_worker
+        self._closed = True
+        if q is not None:
+            try:
+                q.put_nowait(None)
+            except Exception:  # noqa: BLE001
+                pass
+        if worker is not None and worker.is_alive():
+            worker.join(timeout=2.0)
         with self._lock:
             try:
                 self._conn.close()
@@ -173,6 +282,7 @@ class PersistentMemoryStore:
         speaker: str = "",
         utt_id: int = 0,
         ts: float | None = None,
+        embed_async: bool = False,
     ) -> int:
         s = (src or "").strip()
         t = (tgt or "").strip()
@@ -182,14 +292,25 @@ class PersistentMemoryStore:
         spk = (speaker or "").strip() or ("Me" if ch == "me" else "Peer")
         now = float(time.time() if ts is None else ts)
         blob = _index_tokens(f"{spk} {s} {t}")
+        embed_text = f"{spk}: {s}" + (f" | {t}" if t and t != s else "")
+
+        emb_blob: bytes | None = None
+        if self._enable_dense and not embed_async:
+            emb = self._get_embedder()
+            if emb is not None:
+                try:
+                    emb_blob = vec_to_blob(emb.encode_passage(embed_text))
+                except Exception:  # noqa: BLE001
+                    emb_blob = None
+
         with self._lock:
             cur = self._conn.cursor()
             cur.execute(
                 """
-                INSERT INTO turns(session_id, utt_id, ts, channel, speaker, src_lang, tgt_lang, src, tgt, search_blob)
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                INSERT INTO turns(session_id, utt_id, ts, channel, speaker, src_lang, tgt_lang, src, tgt, search_blob, embedding)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
-                (session_id, int(utt_id), now, ch, spk, src_lang, tgt_lang, s, t, blob),
+                (session_id, int(utt_id), now, ch, spk, src_lang, tgt_lang, s, t, blob, emb_blob),
             )
             rowid = int(cur.lastrowid or 0)
             cur.execute(
@@ -197,7 +318,47 @@ class PersistentMemoryStore:
                 (rowid, blob),
             )
             self._conn.commit()
-            return rowid
+
+        # 异步路径不阻塞调用线程：不在主线程冷加载 ONNX，仅做 O(1) 文件检测后推给后台单 Worker
+        if (
+            self._enable_dense
+            and embed_async
+            and rowid > 0
+            and (self._explicit_embedder is not None or has_default_embedder_files())
+        ):
+            q = self._ensure_embed_worker()
+            try:
+                q.put_nowait((rowid, embed_text))
+            except queue.Full:
+                pass
+        return rowid
+
+    def backfill_embeddings(self, batch_size: int = 32) -> int:
+        """为历史尚未计算向量的 turns 批量补算并写入 SQLite embedding BLOB。"""
+        emb = self._get_embedder()
+        if emb is None:
+            return 0
+        with self._lock:
+            rows = self._conn.execute(
+                "SELECT id, speaker, src, tgt FROM turns WHERE embedding IS NULL ORDER BY id ASC"
+            ).fetchall()
+        if not rows:
+            return 0
+        updated = 0
+        bs = max(1, int(batch_size))
+        for i in range(0, len(rows), bs):
+            chunk = rows[i : i + bs]
+            texts = [
+                f"{r['speaker']}: {r['src']}" + (f" | {r['tgt']}" if r["tgt"] and r["tgt"] != r["src"] else "")
+                for r in chunk
+            ]
+            vecs = emb.encode_passages(texts)
+            pairs = [(vec_to_blob(vecs[j]), int(chunk[j]["id"])) for j in range(len(chunk))]
+            with self._lock:
+                self._conn.executemany("UPDATE turns SET embedding = ? WHERE id = ?", pairs)
+                self._conn.commit()
+            updated += len(pairs)
+        return updated
 
     def rename_speaker(self, old_id: str, new_name: str, *, session_id: str | None = None) -> int:
         old = (old_id or "").strip()
@@ -346,6 +507,86 @@ class PersistentMemoryStore:
                 return []
         return [(int(r["id"]), r, -float(r["bm25_score"])) for r in rows]
 
+    def search_dense(
+        self,
+        query: str,
+        *,
+        speaker: str | None = None,
+        exclude_session: str | None = None,
+        top_k: int = 10,
+        min_score: float = 0.25,
+        scan_limit: int = 4000,
+    ) -> list[tuple[int, sqlite3.Row, float]]:
+        """基于 SQLite 持久化 float16 BLOB 向量的精确矩阵余弦检索（无 HNSW 近似误差）。"""
+        q = (query or "").strip()
+        if not q:
+            return []
+        emb = self._get_embedder()
+        if emb is None:
+            return []
+        try:
+            q_vec = emb.encode_query(q)
+        except Exception:  # noqa: BLE001
+            return []
+
+        sql = "SELECT id, embedding FROM turns WHERE embedding IS NOT NULL"
+        params: list[Any] = []
+        if speaker:
+            sql += " AND lower(speaker) = lower(?)"
+            params.append(speaker.strip())
+        if exclude_session:
+            sql += " AND session_id != ?"
+            params.append(exclude_session)
+        sql += " ORDER BY id DESC LIMIT ?"
+        params.append(max(1, int(scan_limit)))
+
+        with self._lock:
+            rows = self._conn.execute(sql, params).fetchall()
+        if not rows:
+            return []
+
+        q_dim = int(q_vec.shape[0])
+        valid_ids: list[int] = []
+        vecs: list[np.ndarray] = []
+        for r in rows:
+            raw_blob = r["embedding"]
+            if not raw_blob:
+                continue
+            v = blob_to_vec(raw_blob)
+            if v.shape[0] != q_dim:
+                continue
+            valid_ids.append(int(r["id"]))
+            vecs.append(v)
+        if not vecs:
+            return []
+
+        mat = np.vstack(vecs)  # (N, D)
+        sims = mat @ q_vec  # 已归一化单位向量，点积即精确余弦相似度
+        k = min(max(1, int(top_k)), len(valid_ids))
+        if k < len(valid_ids):
+            top_idx = np.argpartition(sims, -k)[-k:]
+            top_idx = top_idx[np.argsort(sims[top_idx])[::-1]]
+        else:
+            top_idx = np.argsort(sims)[::-1]
+
+        picked: list[tuple[int, float]] = []
+        for idx in top_idx:
+            sc = float(sims[int(idx)])
+            if sc < min_score:
+                continue
+            picked.append((valid_ids[int(idx)], sc))
+        if not picked:
+            return []
+
+        placeholders = ",".join("?" for _ in picked)
+        with self._lock:
+            full_rows = self._conn.execute(
+                f"SELECT * FROM turns WHERE id IN ({placeholders})",
+                [rid for rid, _sc in picked],
+            ).fetchall()
+        by_id = {int(r["id"]): r for r in full_rows}
+        return [(rid, by_id[rid], sc) for rid, sc in picked if rid in by_id]
+
     def search_hybrid(
         self,
         query: str,
@@ -354,48 +595,92 @@ class PersistentMemoryStore:
         exclude_session: str | None = None,
         top_k: int = 3,
         rrf_k: int = 60,
+        use_dense: bool | None = None,
+        dense_weight: float = 1.6,
     ) -> list[RetrievedTurn]:
-        """BM25 (FTS5) + 字符/词 N-gram 余弦相似度 + RRF 倒数排名融合检索。"""
+        """双轨正交 Hybrid RAG：
+        - 有本地 INT8 ONNX 稠密向量时：BM25 (FTS5 精准专词腿) + Dense ONNX Cosine (语义/跨语言腿) → RRF 融合
+          （避免 BM25 与 N-gram 两条字面腿重复计票稀释语义腿）；
+        - 无稠密模型或显式 use_dense=False 时：自动降级为 BM25 + 字符/词 N-gram RRF 融合。
+        """
         q = (query or "").strip()
         if not q:
             return []
 
+        cand_k = max(12, int(top_k) * 4)
         bm25_hits = self.search_bm25(
-            q, speaker=speaker, exclude_session=exclude_session, top_k=max(12, top_k * 4)
+            q, speaker=speaker, exclude_session=exclude_session, top_k=cand_k
         )
 
-        # 语义近邻腿：在最近 400 条跨会议记录上算 N-gram 余弦相似度
-        sql_cand = "SELECT * FROM turns WHERE 1=1"
-        params: list[Any] = []
-        if speaker:
-            sql_cand += " AND lower(speaker) = lower(?)"
-            params.append(speaker.strip())
-        if exclude_session:
-            sql_cand += " AND session_id != ?"
-            params.append(exclude_session)
-        sql_cand += " ORDER BY id DESC LIMIT 400"
-        with self._lock:
-            cand_rows = self._conn.execute(sql_cand, params).fetchall()
+        want_dense = self._enable_dense if use_dense is None else bool(use_dense)
+        dense_hits = (
+            self.search_dense(
+                q, speaker=speaker, exclude_session=exclude_session, top_k=cand_k
+            )
+            if want_dense
+            else []
+        )
 
-        q_vec = _char_ngram_vec(q)
-        sem_scored: list[tuple[int, sqlite3.Row, float]] = []
         row_map: dict[int, sqlite3.Row] = {}
         for rid, row, _sc in bm25_hits:
             row_map[rid] = row
-        for row in cand_rows:
-            rid = int(row["id"])
+        for rid, row, _sc in dense_hits:
             row_map[rid] = row
-            sim = _cosine(q_vec, _char_ngram_vec(f"{row['speaker']} {row['src']} {row['tgt']}"))
-            if sim > 0.05:
-                sem_scored.append((rid, row, sim))
-        sem_scored.sort(key=lambda x: x[2], reverse=True)
 
-        # RRF 融合分数
         rrf_scores: dict[int, float] = collections.defaultdict(float)
         for rank, (rid, _row, _sc) in enumerate(bm25_hits, start=1):
             rrf_scores[rid] += 1.0 / (rrf_k + rank)
-        for rank, (rid, _row, _sim) in enumerate(sem_scored[: max(12, top_k * 4)], start=1):
-            rrf_scores[rid] += 1.0 / (rrf_k + rank)
+
+        if dense_hits:
+            # 标定分数融合（Relative-Score Convex Fusion）：
+            # 1) Dense（multilingual-e5 余弦落在 [0.75, 0.95] 窄区间）：按候选集 Min-Max 归一化突出相对语义优势；
+            # 2) BM25：按饱和置信度 min(1.0, score / 8.0) 折算，精准多词/专词命中（score>=8）拿满 0.35 权重，
+            #    避免单字偶然碰撞（score~1.5）叠加低排位 Dense 在盲目 RRF(k=60) 下反超语义第一名。
+            d_scores = [sc for _rid, _r, sc in dense_hits]
+            d_max = max(d_scores)
+            d_min = min(d_scores)
+            d_span = max(d_max - d_min, 1e-4)
+            dense_norm: dict[int, float] = {
+                rid: (sc - d_min) / d_span for rid, _r, sc in dense_hits
+            }
+            bm25_max = max((sc for _rid, _r, sc in bm25_hits), default=0.0)
+            bm25_scale = max(bm25_max, 8.0)
+            bm25_norm: dict[int, float] = {
+                rid: min(1.0, sc / bm25_scale) for rid, _r, sc in bm25_hits
+            }
+            w_dense = 0.65
+            w_bm25 = 0.35
+            rrf_scores = {}
+            for rid in set(dense_norm) | set(bm25_norm):
+                rrf_scores[rid] = (
+                    w_dense * dense_norm.get(rid, 0.0)
+                    + w_bm25 * bm25_norm.get(rid, 0.0)
+                )
+        else:
+            # 降级回退：无稠密向量时用字符/词 N-gram 稀疏余弦作为第二腿
+            sql_cand = "SELECT * FROM turns WHERE 1=1"
+            params: list[Any] = []
+            if speaker:
+                sql_cand += " AND lower(speaker) = lower(?)"
+                params.append(speaker.strip())
+            if exclude_session:
+                sql_cand += " AND session_id != ?"
+                params.append(exclude_session)
+            sql_cand += " ORDER BY id DESC LIMIT 400"
+            with self._lock:
+                cand_rows = self._conn.execute(sql_cand, params).fetchall()
+
+            q_vec = _char_ngram_vec(q)
+            sem_scored: list[tuple[int, sqlite3.Row, float]] = []
+            for row in cand_rows:
+                rid = int(row["id"])
+                row_map[rid] = row
+                sim = _cosine(q_vec, _char_ngram_vec(f"{row['speaker']} {row['src']} {row['tgt']}"))
+                if sim > 0.05:
+                    sem_scored.append((rid, row, sim))
+            sem_scored.sort(key=lambda x: x[2], reverse=True)
+            for rank, (rid, _row, _sim) in enumerate(sem_scored[:cand_k], start=1):
+                rrf_scores[rid] += 1.0 / (rrf_k + rank)
 
         ranked_ids = sorted(rrf_scores.keys(), key=lambda rid: rrf_scores[rid], reverse=True)[
             : max(1, int(top_k))

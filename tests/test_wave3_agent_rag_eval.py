@@ -149,3 +149,86 @@ def test_proactive_agent_event_bus_tools_rag_and_hitl(tmp_path: Path) -> None:
             agent.close()
     finally:
         store.close()
+
+
+def test_sqlite_dense_embedding_migration_async_backfill_and_fallback(tmp_path: Path) -> None:
+    import sqlite3
+    import numpy as np
+    from app.local_embedder import blob_to_vec, vec_to_blob
+
+    # 1) float16 BLOB 往返精度
+    v = np.array([0.6, 0.8, 0.0, 0.0], dtype=np.float32)
+    v2 = blob_to_vec(vec_to_blob(v))
+    assert v2.shape == (4,)
+    assert abs(float(np.dot(v, v2)) - 1.0) < 1e-3
+
+    # 2) 模拟无 embedding 列的旧版 SQLite 自动迁移
+    db_path = tmp_path / "legacy.db"
+    conn = sqlite3.connect(str(db_path))
+    conn.executescript(
+        """
+        CREATE TABLE turns (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            session_id TEXT NOT NULL,
+            utt_id INTEGER NOT NULL DEFAULT 0,
+            ts REAL NOT NULL,
+            channel TEXT NOT NULL,
+            speaker TEXT NOT NULL DEFAULT '',
+            src_lang TEXT NOT NULL DEFAULT 'zh',
+            tgt_lang TEXT NOT NULL DEFAULT 'en',
+            src TEXT NOT NULL DEFAULT '',
+            tgt TEXT NOT NULL DEFAULT '',
+            search_blob TEXT NOT NULL DEFAULT ''
+        );
+        CREATE VIRTUAL TABLE turns_fts USING fts5(search_blob, content='turns', content_rowid='id');
+        INSERT INTO turns(session_id, utt_id, ts, channel, speaker, src, tgt, search_blob)
+        VALUES ('old-sess', 1, 1.0, 'peer', 'Alex', 'trim cloud bills by thirty percent', '削减三成云开支', 'cloud bills');
+        INSERT INTO turns_fts(rowid, search_blob) VALUES (1, 'cloud bills');
+        """
+    )
+    conn.commit()
+    conn.close()
+
+    # 3) 用可控桩编码器验证零字面重合的语义检索 + 历史 backfill + 异步写入 + 无稠密降级
+    class _StubEmbedder:
+        def encode_passage(self, text: str) -> np.ndarray:
+            if "cloud" in text or "云开支" in text:
+                return np.array([1.0, 0.0, 0.0, 0.0], dtype=np.float32)
+            return np.array([0.0, 1.0, 0.0, 0.0], dtype=np.float32)
+
+        def encode_passages(self, texts: list[str]) -> np.ndarray:
+            return np.vstack([self.encode_passage(t) for t in texts])
+
+        def encode_query(self, text: str) -> np.ndarray:
+            if "服务器经费" in text:
+                return np.array([1.0, 0.0, 0.0, 0.0], dtype=np.float32)
+            return np.array([0.0, 1.0, 0.0, 0.0], dtype=np.float32)
+
+    store = PersistentMemoryStore(db_path, embedder=_StubEmbedder(), enable_dense=True)
+    try:
+        # 迁移自动加列并 backfill 历史记录
+        assert store.backfill_embeddings() == 1
+        # 异步写入一条无关干扰项
+        store.add_turn(
+            session_id="old-sess",
+            channel="me",
+            speaker="Me",
+            src="今天天气真不错",
+            tgt="Nice weather today",
+            utt_id=2,
+            embed_async=True,
+        )
+        store.flush_embeddings(timeout=5.0)
+
+        # 零字面重合查询：BM25 查不到，Dense + Hybrid 精准命中第 1 名
+        assert store.search_bm25("服务器经费压缩了多少") == []
+        dense_hits = store.search_dense("服务器经费压缩了多少", top_k=2)
+        assert len(dense_hits) >= 1 and int(dense_hits[0][1]["utt_id"]) == 1
+        hyb_hits = store.search_hybrid("服务器经费压缩了多少", top_k=2, use_dense=True)
+        assert len(hyb_hits) >= 1 and hyb_hits[0].utt_id == 1
+
+        # use_dense=False 优雅降级走 BM25+N-gram
+        lex_hits = store.search_hybrid("cloud bills", top_k=2, use_dense=False)
+        assert len(lex_hits) >= 1 and lex_hits[0].utt_id == 1
+    finally:
+        store.close()

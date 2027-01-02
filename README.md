@@ -30,7 +30,7 @@ flowchart TB
 
     subgraph L4["4. 主动式会议 Agent & 三层 Hybrid RAG 平面"]
         AGENT["🤖 ProactiveMeetingAgent<br/>2级触发路由 (F1 96.3%) · 5工具注册表 · HITL 术语挖词"]
-        RAG["🗄️ 三层持久化记忆 (SQLite FTS5 + N-gram RRF)<br/>跨会议溯源检索 (0.68ms) · 按人头行动项 · 说话人名册"]
+        RAG["🗄️ 三层持久化记忆 (SQLite FTS5 + INT8 ONNX 稠密向量)<br/>跨会议标定融合检索 (Recall@1 92.3% / @3 100%) · 按人头行动项 · 说话人名册"]
         COPILOT["💡 懒加载副驾：Qwen3.5-0.8B (GBNF JSON)<br/>2分钟摘要 · 3条英文回复 · 触发时暂停精修让核"]
     end
 
@@ -65,7 +65,7 @@ flowchart TB
 | **快慢异构翻译** | 首稿延迟 / 精修模型 | 同步阻塞等待 | **快层 `88.4 ms` / `Hy-MT3-1.8B` `1.71 s`** | 0 阻塞 / 0 乱码 |
 | **多人声纹分离** | `3D-Speaker CAM++` 192d | 单一 `[对方]` | **~120 ms/句**（与 2-Pass 并行 **0 增耗**） | 支持改名与按人头归属 |
 | **主动式会议 Agent** | Trigger Precision / Recall / F1 | 手动按钮触发 | **`92.9%` / `100.0%` / `96.3%`** (`2.32ms/turn`) | 行动项归属 & 溯源 **100%** |
-| **跨会议 Hybrid RAG** | SQLite FTS5 + N-gram RRF | 无跨会议记忆 | **Recall@1 `100%` / MRR `1.0`** (`0.68 ms`) | 毫秒级带引用卡片召回 |
+| **跨会议 Hybrid RAG** | SQLite FTS5 + INT8 ONNX 标定融合 (26 问) | BM25+N-gram `69.2%` (同义 `25%`) | **Recall@1 `92.3%` / @3 `100%` / MRR `0.955`** (`8.8 ms`) | 同义改写 **`+62.5%`** · 单文件零外置库 |
 
 ---
 
@@ -93,6 +93,7 @@ python -m venv .venv
 .\.venv\Scripts\python.exe scripts\download_smart_turn.py
 .\.venv\Scripts\python.exe scripts\download_gtcrn.py
 .\.venv\Scripts\python.exe scripts\download_speaker_campplus.py
+.\.venv\Scripts\python.exe scripts\download_embedding_model.py
 .\.venv\Scripts\python.exe scripts\download_hy_mt3.py
 .\.venv\Scripts\python.exe scripts\download_local_llm.py --model qwen3.5-0.8b
 ```
