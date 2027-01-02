@@ -242,10 +242,13 @@ flowchart LR
 ### 10. 第二波零抢核闭环升级：RAG-Augmented Copilot + 跨会议 192 维 CAM++ 声纹持久化认人
 - **升级 1：RAG-Augmented Reply Copilot**（[app/meeting_copilot.py](file:///D:/xuanjian/realtime-translate/app/meeting_copilot.py) + [scripts/subtitle_server.py](file:///D:/xuanjian/realtime-translate/scripts/subtitle_server.py)）：
   - **痛点**：此前用户点击「3 条英文回复建议」时，Copilot 只看最近 8 轮当前对话，完全不查 SQLite+ONNX 跨会议记忆库；对方追问上周决议/数字时只能生成泛泛客套话。
-  - **方案**：在 `suggest_replies()` 调 `Qwen3.5-0.8B` 前自动用对方最新发言跑一次 `memory_store.search_hybrid()`（仅 **`~7–12 ms`**，对实时同传 **`+0 ms`** 影响），命中的高置信历史事实（标定融合分 ≥**`0.58`**）直接注入 Prompt 并在 Web Copilot 面板顶部展示绿色 `📚 已引用跨会议记忆` 引用条；离线回退模式同样直接引用历史依据。
-  - **真音频 + 真模型（`Parakeet-TDT-0.6B` + `e5-small` + `Qwen3.5-0.8B`）A/B 实测与调参**：
-    - 追问上周发版日期与预算上限时：**改前（无 RAG）** `Qwen3.5-0.8B` 只能输出空占位符 `"We locked the v2.4 release date on [Date]. Our budget cap is $[Amount]."`；**改后（有 RAG）** 12 ms 命中历史决议 `[2026-05-01-sync #1 · Alex]`（`score=0.779`），直接生成 `"Lock date: June 15, 2026. Budget cap: $50,000."`；
-    - **实测抓出的阈值细节**：最初门槛设为 `0.45`，在真实英文语音 `mslt_en_zh_004.wav` 转写测试中把一条弱相关历史句（`score=0.496`）带进小模型 Prompt 导致回答跑偏；收紧至 **`0.58`** 后精准只保留 `score=0.692` 的相关事实，彻底消除噪音干扰。
+  - **方案**：在 `suggest_replies()` 调 `Qwen3.5-0.8B` 前自动用对方最新发言跑一次 `memory_store.search_hybrid()`（仅 **`~7–12 ms`**，对实时同传 **`+0 ms`** 影响），命中的高置信历史事实直接注入 Prompt 并在 Web Copilot 面板顶部展示绿色 `📚 已引用跨会议记忆` 引用条；离线回退模式同样直接引用历史依据。
+  - **真音频 + 真模型（`Parakeet-TDT-0.6B` + `e5-small` + `Qwen3.5-0.8B`）A/B 实测与“多信号自适应门禁”升级**：
+    - 追问上周发版日期与预算上限时：**改前（无 RAG）** `Qwen3.5-0.8B` 只能输出空占位符 `"We locked the v2.4 release date on [Date]. Our budget cap is $[Amount]."`；**改后（有 RAG）** 12 ms 命中历史决议 `[2026-05-01-sync #1 · Alex]`（`raw_dense=0.8816`），直接生成 `"Lock date: June 15, 2026. Budget cap: $50,000."`；
+    - **深度排坑（为什么不能用单个固定阈值过滤 Min-Max 融合分？）**：
+      - 实测 11 条全库无关闲聊（如“今天午饭吃什么？”“咖啡凉了”“What's the weather like tomorrow?”）发现：Min-Max 归一化会把全库最高的那条无关记录强行拉成 `1.00 × 0.65 = 0.65`，导致 **单固定阈值（哪怕抬到 `0.58`）在 11 条闲聊上误召回率高达 `11/11 (100%)`**！同时中文短句因 `e5-small` 各向异性基线高达 `0.85`，单纯写死原始余弦门槛也会失效。
+      - **治本方案（`filter_relevant_hits()`，+0 ms）**：把**排序分**与**门禁信号**解耦——在 `RetrievedTurn` 上透传 `raw_dense / raw_bm25 / dense_z / dense_margin`，构建三层门禁：① **绝对语义底线**（`raw_dense >= 0.815`）；② **相对背景离群峰检验**（`raw_bm25 >= 4.0`，或词面+语义双确认 `bm25 >= 2.0 & z >= 2.4`，或纯语义显著峰 `z >= 3.0 & margin >= 0.025`，解决中英文基线漂移）；③ **Top-1/Top-2 悬崖截断（Elbow Cut）**（Top-2 落后 Top-1 超过 `0.035` 余弦或低于 `0.78×` 融合分直接剪掉）。
+      - **26 正例 + 11 闲聊负例对照实测**：正例保留 **`25/26 (96.2%)`**，全库无关闲聊误召回率从 **`11/11 (100%)` 断崖降至 `0/11 (0.0%)`**，额外耗时 **`+0 ms`**。
 - **升级 2：跨会议 192 维 CAM++ 声纹持久化**（[app/speaker_id.py](file:///D:/xuanjian/realtime-translate/app/speaker_id.py) + [app/memory_store.py](file:///D:/xuanjian/realtime-translate/app/memory_store.py) + [app/pipeline.py](file:///D:/xuanjian/realtime-translate/app/pipeline.py)）：
   - **隐蔽 Bug**：此前 `speaker_profiles` 只存字符串映射 `Peer-1 → Alex`，没存 CAM++ 192 维声纹。第二天开会若 **Bob** 先开口被分到 `Peer-1`，就会被错认成 `Alex`！
   - **方案**：SQLite `speaker_profiles` 自动迁移新增 `voiceprint BLOB`（192 维 `float16` 仅 **384 字节/人**）；网页点改名 `Peer-1 → Alex` 时通过 `OnlineSpeakerTracker.rename()` 同步更新当前质心并持久化声纹（同步修复 `_BoundHandler` 上回调方法被 Python 描述符误绑定 `self` 的隐患）；下次开会 `TranslatePipeline._attach_engine()` 自动调用 `seed_profiles()` 载入所有具名声纹（且匿名 `Peer-N` 独立计数，绝不与具名声纹冲突）。

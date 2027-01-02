@@ -414,3 +414,120 @@ def test_rag_augmented_copilot_and_cross_meeting_voiceprint_persistence(tmp_path
         assert trk2.assign_embedding(alex_noisy).speaker_id == "Alex"
     finally:
         store.close()
+
+
+def test_rag_multi_signal_gate_blocks_off_topic_chitchat(tmp_path: Path) -> None:
+    """多信号自适应门禁：全库无关闲聊（中/英）必须 0 误召回，彻底修复 Min-Max 矮子里拔将军漏洞。"""
+    from app.context_memory import DialogueMemory
+    from app.meeting_copilot import MeetingCopilot
+    from app.memory_store import RetrievedTurn, filter_relevant_hits
+
+    # 1) 纯函数契约验证：即使融合分被 Min-Max 拉伸到 0.65，低绝对分或低背景 Z-Score 必须拦截
+    fake_chitchat = [
+        RetrievedTurn(
+            session_id="2026-12-20",
+            utt_id=1,
+            ts=100.0,
+            channel="peer",
+            speaker="Alex",
+            src="We finalized v2.4 launch date.",
+            tgt="我们敲定了 v2.4 发布日期。",
+            score=0.65,
+            citation="[2026-12-20 #1 · Alex]",
+            raw_dense=0.832,
+            raw_bm25=0.0,
+            dense_z=1.95,
+            dense_margin=0.011,
+            bg_count=10,
+        )
+    ]
+    assert filter_relevant_hits(fake_chitchat, has_dense=True) == []
+
+    # 2) Elbow Cut 验证：Top-1 强命中 + Top-2 断崖下跌，只保留 Top-1
+    fake_elbow = [
+        RetrievedTurn(
+            session_id="2026-12-20",
+            utt_id=1,
+            ts=100.0,
+            channel="peer",
+            speaker="Alex",
+            src="v2.4 launch date June 15 budget $50k",
+            tgt="v2.4 发布日期 6 月 15 日预算 5 万美元",
+            score=0.89,
+            citation="[2026-12-20 #1 · Alex]",
+            raw_dense=0.895,
+            raw_bm25=6.2,
+            dense_z=4.8,
+            dense_margin=0.06,
+            bg_count=10,
+        ),
+        RetrievedTurn(
+            session_id="2026-12-20",
+            utt_id=2,
+            ts=101.0,
+            channel="me",
+            speaker="Me",
+            src="I will send latency report Friday",
+            tgt="周五前发压测报告",
+            score=0.61,
+            citation="[2026-12-20 #2 · Me]",
+            raw_dense=0.835,
+            raw_bm25=2.1,
+            dense_z=2.6,
+            dense_margin=0.026,
+            bg_count=10,
+        ),
+    ]
+    kept = filter_relevant_hits(fake_elbow, has_dense=True)
+    assert len(kept) == 1 and kept[0].utt_id == 1
+
+    # 3) 端到端真实库验证（若本地已下载 e5-small 则走真向量检索）
+    store = PersistentMemoryStore(tmp_path / "gate.db", enable_dense=True)
+    gs = GlossaryStore(tmp_path / "g.json")
+    try:
+        rows = [
+            ("2026-12-20", 1, "Alex", "We decided to keep f16 KV cache on AVX2 CPUs because q8 KV was slower.", "我们在 AVX2 CPU 上保留 f16 KV 缓存。"),
+            ("2026-12-20", 2, "Bob", "The canary deployment rollback threshold is set to p99 latency above 200ms.", "灰度回滚阈值设为 p99 超过 200ms。"),
+            ("2026-12-22", 1, "Alex", "We finalized the v2.4 launch date for June 15, 2026 with a $50,000 budget cap.", "我们定好 v2.4 发布日期 2026-06-15，预算上限 5 万美元。"),
+            ("2026-12-22", 2, "Bob", "Redis segmented locks cut cold-cache database queries from 16 down to 1.", "Redis 分段锁把冷缓存回源从 16 次降到 1 次。"),
+            ("2026-12-24", 1, "Me", "我们禁用了剧毒有机磷药剂并强制要求五天采收间隔期。", "We prohibited toxic organophosphate chemicals and enforced a five-day harvest buffer."),
+            ("2026-12-24", 2, "Bob", "Circuit breaker opens after three failures within sixty seconds.", "熔断器 60 秒失败 3 次触发。"),
+        ]
+        for sid, uid, spk, s, t in rows:
+            store.add_turn(
+                session_id=sid,
+                utt_id=uid,
+                channel="peer" if spk != "Me" else "me",
+                speaker=spk,
+                src=s,
+                tgt=t,
+            )
+
+        for chitchat in [
+            "今天午饭吃什么？",
+            "What is the weather like tomorrow?",
+            "咖啡凉了，我去倒杯水。",
+            "Happy birthday to you!",
+        ]:
+            mem = DialogueMemory(max_turns=4)
+            mem.add_turn(channel="peer", src_lang="zh", tgt_lang="en", src=chitchat, tgt="", speaker="Alex")
+            cp = MeetingCopilot(mem, gs, llm_client=None, memory_store=store, session_id="2026-12-31")
+            res = cp.suggest_replies(n=3)
+            assert res["rag_citations"] == [], f"Off-topic query leaked citation: {chitchat} -> {res['rag_citations']}"
+
+        # 真实业务追问仍能精准命中唯一对应历史事实
+        mem_ok = DialogueMemory(max_turns=4)
+        mem_ok.add_turn(
+            channel="peer",
+            src_lang="en",
+            tgt_lang="zh",
+            src="When is the v2.4 launch date and what is the budget cap?",
+            tgt="v2.4 发布日期和预算上限是多少？",
+            speaker="Alex",
+        )
+        cp_ok = MeetingCopilot(mem_ok, gs, llm_client=None, memory_store=store, session_id="2026-12-31")
+        res_ok = cp_ok.suggest_replies(n=3)
+        assert len(res_ok["rag_citations"]) == 1
+        assert "June 15" in res_ok["rag_citations"][0]["src"]
+    finally:
+        store.close()

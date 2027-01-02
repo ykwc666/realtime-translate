@@ -295,7 +295,9 @@ class MeetingCopilot:
         }
 
     def _retrieve_cross_meeting_context(self, query: str, top_k: int = 2) -> list[dict[str, Any]]:
-        """在生成回复前用 ~7ms 跨会议 Hybrid RAG 检索相关历史事实（零额外常驻开销）。"""
+        """在生成回复前用 ~7ms 跨会议 Hybrid RAG 检索相关历史事实（多信号自适应门禁，+0ms 控噪）。"""
+        from .memory_store import filter_relevant_hits
+
         ms = self.memory_store
         q = (query or "").strip()
         if ms is None or not q or not hasattr(ms, "search_hybrid"):
@@ -305,12 +307,9 @@ class MeetingCopilot:
         except Exception:  # noqa: BLE001
             return []
         has_dense = bool(getattr(ms, "has_dense_embedder", False))
-        # 实测 0.45 会把少量弱相关/无关键词重叠的历史句带入小模型 prompt 导致跑偏，抬高至 0.58 严控信噪比
-        min_sc = 0.58 if has_dense else 0.015
+        filtered = filter_relevant_hits(hits, has_dense=has_dense)
         out: list[dict[str, Any]] = []
-        for h in hits:
-            if float(getattr(h, "score", 0.0)) < min_sc:
-                continue
+        for h in filtered:
             out.append(
                 {
                     "citation": h.citation,
@@ -320,6 +319,9 @@ class MeetingCopilot:
                     "src": h.src,
                     "tgt": h.tgt,
                     "score": h.score,
+                    "raw_dense": float(getattr(h, "raw_dense", 0.0)),
+                    "raw_bm25": float(getattr(h, "raw_bm25", 0.0)),
+                    "dense_z": float(getattr(h, "dense_z", 0.0)),
                 }
             )
         return out

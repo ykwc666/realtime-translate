@@ -115,6 +115,69 @@ class RetrievedTurn:
     tgt: str
     score: float
     citation: str
+    raw_dense: float = 0.0
+    raw_bm25: float = 0.0
+    dense_z: float = 0.0
+    dense_margin: float = 0.0
+    bg_count: int = 0
+
+
+def filter_relevant_hits(
+    hits: list[RetrievedTurn],
+    *,
+    has_dense: bool = True,
+) -> list[RetrievedTurn]:
+    """多信号自适应相关性门禁（彻底解决单常数阈值 + Min-Max 矮子里拔将军问题，+0 ms）：
+
+    1. 绝对语义底线（防各向异性低分漂移）：raw_dense >= 0.815（或无向量高 BM25 >= 5.0）；
+    2. 相对背景显著性（Peak-Over-Background，抗中英文不同余弦基线）：
+       - 候选集 >= 4 条时，要求满足以下之一：
+         a) 强关键词命中：raw_bm25 >= 4.0；
+         b) 词面 + 语义双确认：raw_bm25 >= 2.0 且 dense_z >= 2.4；
+         c) 纯语义显著离群峰：dense_z >= 3.0 且 dense_margin >= 0.025；
+       - 极小库（1~3 条无统计背景）退化为 raw_bm25 >= 2.5 或 raw_dense >= 0.84；
+    3. 悬崖截断（Elbow / Margin Cut）：Top-2+ 必须贴近 Top-1（raw_dense 差 <= 0.035 且融合分 >= 0.78 * top1）。
+    """
+    if not hits:
+        return []
+    if not has_dense:
+        kept_lex: list[RetrievedTurn] = []
+        for h in hits:
+            if float(h.score) < 0.015:
+                continue
+            if kept_lex and float(h.score) < float(kept_lex[0].score) * 0.75:
+                continue
+            kept_lex.append(h)
+        return kept_lex
+
+    kept: list[RetrievedTurn] = []
+    for h in hits:
+        d = float(h.raw_dense)
+        bm = float(h.raw_bm25)
+        if d <= 0.0:
+            # 仅 BM25 命中但未进 Dense Top-K：要求极高专词分
+            passed = bm >= 5.0
+        elif d < 0.815:
+            passed = False
+        elif int(h.bg_count) >= 4:
+            passed = (
+                bm >= 4.0
+                or (bm >= 2.0 and float(h.dense_z) >= 2.4)
+                or (float(h.dense_z) >= 3.0 and float(h.dense_margin) >= 0.025)
+            )
+        else:
+            passed = (bm >= 2.5) or (d >= 0.84)
+
+        if not passed:
+            continue
+        if kept:
+            top1 = kept[0]
+            if d > 0.0 and float(top1.raw_dense) > 0.0 and d < float(top1.raw_dense) - 0.035:
+                continue
+            if float(h.score) < float(top1.score) * 0.78:
+                continue
+        kept.append(h)
+    return kept
 
 
 class PersistentMemoryStore:
@@ -679,15 +742,29 @@ class PersistentMemoryStore:
         for rank, (rid, _row, _sc) in enumerate(bm25_hits, start=1):
             rrf_scores[rid] += 1.0 / (rrf_k + rank)
 
+        raw_dense_map: dict[int, float] = {rid: float(sc) for rid, _r, sc in dense_hits}
+        raw_bm25_map: dict[int, float] = {rid: float(sc) for rid, _r, sc in bm25_hits}
+        dense_bg_count = len(dense_hits)
+        bg_mean = 0.0
+        bg_med = 0.0
+        bg_std = 1.0
+
         if dense_hits:
             # 标定分数融合（Relative-Score Convex Fusion）：
             # 1) Dense（multilingual-e5 余弦落在 [0.75, 0.95] 窄区间）：按候选集 Min-Max 归一化突出相对语义优势；
             # 2) BM25：按饱和置信度 min(1.0, score / 8.0) 折算，精准多词/专词命中（score>=8）拿满 0.35 权重，
-            #    避免单字偶然碰撞（score~1.5）叠加低排位 Dense 在盲目 RRF(k=60) 下反超语义第一名。
+            #    避免单字偶然碰撞（score~1.5）叠加低排位 Dense 在盲目 RRF(k=60) 下反超语义第一名；
+            # 3) 同时计算相对背景分布的 Z-Score 与 Margin 附带在 RetrievedTurn 上，供门禁拦截“全库无关闲聊”。
             d_scores = [sc for _rid, _r, sc in dense_hits]
             d_max = max(d_scores)
             d_min = min(d_scores)
             d_span = d_max - d_min
+            if len(d_scores) >= 2:
+                bg = sorted(d_scores, reverse=True)[1:]
+                bg_arr = np.asarray(bg, dtype=np.float64)
+                bg_mean = float(np.mean(bg_arr))
+                bg_med = float(np.median(bg_arr))
+                bg_std = float(np.std(bg_arr)) + 1e-6
             dense_norm: dict[int, float] = {
                 rid: (1.0 if d_span < 1e-4 else (sc - d_min) / d_span)
                 for rid, _r, sc in dense_hits
@@ -740,6 +817,10 @@ class PersistentMemoryStore:
             sess = str(r["session_id"])
             uid = int(r["utt_id"])
             spk = str(r["speaker"] or ("Me" if r["channel"] == "me" else "Peer"))
+            rd = raw_dense_map.get(rid, 0.0)
+            rbm = raw_bm25_map.get(rid, 0.0)
+            dz = (rd - bg_mean) / bg_std if (rd > 0.0 and dense_bg_count >= 2) else 0.0
+            dm = (rd - bg_med) if (rd > 0.0 and dense_bg_count >= 2) else 0.0
             out.append(
                 RetrievedTurn(
                     session_id=sess,
@@ -751,6 +832,11 @@ class PersistentMemoryStore:
                     tgt=str(r["tgt"]),
                     score=round(float(rrf_scores[rid]), 5),
                     citation=f"[{sess} #{uid} · {spk}]",
+                    raw_dense=round(rd, 5),
+                    raw_bm25=round(rbm, 4),
+                    dense_z=round(dz, 3),
+                    dense_margin=round(dm, 5),
+                    bg_count=dense_bg_count,
                 )
             )
         return out
